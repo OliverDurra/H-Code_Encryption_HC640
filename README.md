@@ -13,22 +13,17 @@
 | Mix | invertible rotate-XOR across four 32-bit words |
 | Key schedule | chained, S-box-nonlinear update of 8 key words per round |
 | Mode | CTR: 96-bit random nonce + 32-bit counter |
-| Output | 640 hieroglyphs (U+13000–U+1327F) × 5 colors = 3200 symbols, 7 bytes → 5 symbols |
-
-Colors: red `r`, orange `o`, yellow `y`, green `g`, blue `b`.
+| Output | 640 hieroglyphs (U+13000–U+1327F), 8 bytes → 7 glyphs (9.14 bits/glyph) |
 
 ## Usage
 
 ```sh
 cargo build --release
 K=$(./target/release/hc640 keygen)
-echo "hello" | ./target/release/hc640 encrypt --key $K                 > msg.txt   # copy-paste form
-echo "hello" | ./target/release/hc640 encrypt --key $K --style ansi              # colored terminal
-echo "hello" | ./target/release/hc640 encrypt --key $K --style html    > msg.html  # colored page
+echo "hello" | ./target/release/hc640 encrypt --key $K              > msg.txt
+echo "hello" | ./target/release/hc640 encrypt --key $K --style html > msg.html
 ./target/release/hc640 decrypt --key $K < msg.txt
 ```
-
-Plain text can't carry color, so the `text` form writes a color letter after each glyph.
 
 ## Known gaps
 

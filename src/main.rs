@@ -7,7 +7,7 @@ HC640 — H-Code Encryption (EXPERIMENTAL, unreviewed; do not protect real data)
 
 USAGE:
   hc640 keygen                                   print a random 256-bit key (64 hex chars)
-  hc640 encrypt (--key HEX | --key-file PATH) [--style text|ansi|html]   stdin -> stdout
+  hc640 encrypt (--key HEX | --key-file PATH) [--style text|html]   stdin -> stdout
   hc640 decrypt (--key HEX | --key-file PATH)                             stdin -> stdout
 ";
 
@@ -50,7 +50,6 @@ fn main() {
             "--style" => {
                 style = match val().as_str() {
                     "text" => Style::Text,
-                    "ansi" => Style::Ansi,
                     "html" => Style::Html,
                     s => die(&format!("unknown style {s}")),
                 }
