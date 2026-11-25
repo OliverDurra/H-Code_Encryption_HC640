@@ -36,10 +36,10 @@ suite 4 (cascade-v4):  M = XChaCha20-Poly1305(k_x, nonce, A, P)
 
 Opening checks the outer tag, then the inner tag, each before that layer decrypts.
 
-## 3. Message (format version 9)
+## 3. Message (format version 10)
 
 ```
-header = version (1) = 0x09 || kdf (1) || kdf params || nonce (24) || suite (1)
+header = version (1) = 0x0A || kdf (1) || kdf params || nonce (24) || suite (1)
 body   = suite_seal(master, nonce, A = header, payload)
 message = header || body
 ```
@@ -60,8 +60,13 @@ message = header || body
 recipient public: x_pub (32), ek (1568)
 sender: e random; eph = X25519(e, 9); ss_x = X25519(e, x_pub), reject if all zero
         (ct, ss_m) = ML-KEM-1024.Encaps(ek)
-secret = HMAC("HC640 v3 hybrid", ss_m || ss_x || eph || x_pub)
+secret = HMAC("HC640 v4 hybrid", ss_m || ss_x || ct || eph || x_pub)
 ```
+
+All five inputs are fixed length (32, 32, 1568, 32, 32). Hashing the ML-KEM ciphertext `ct` makes
+this the generic parallel combiner (Giacon–Heuer–Poettering, PKC 2018): IND-CCA if either KEM is,
+with HMAC-SHA256 modelled as a random oracle. Format 9 / stream 2 used the X-Wing shape without `ct`;
+that relied on ML-KEM's C2PRI property, which X-Wing proves only for ML-KEM-768 with SHA3-256.
 
 ### 3.3 Multi-recipient stanza i (0-based)
 
@@ -95,10 +100,10 @@ ciphertext, re-encrypting a signed payload to someone else breaks the signature.
 - **ASCII:** `"HC640A:"` followed by Base64url (no padding) of the message bytes, in 76-column lines.
   Readers ignore whitespace.
 
-## 4. Stream (binary, version 2)
+## 4. Stream (binary, version 3)
 
 ```
-header = "HC640STR" || 0x02 || kdf || kdf params || nonce_prefix (16) || suite (1) || chunk_log2 (1) || signed (1)
+header = "HC640STR" || 0x03 || kdf || kdf params || nonce_prefix (16) || suite (1) || chunk_log2 (1) || signed (1)
 H      = SHA-256(header);  k = HMAC(master, "HC640 stream v1")
 chunk i = suite_seal(suite, k, nonce = nonce_prefix || u64(i), A = H || u64(i) || flag, data_i)
   flag = 0 (more), 1 (last data chunk); data chunks are exactly 2^chunk_log2 bytes except the last (0..=)

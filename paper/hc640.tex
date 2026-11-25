@@ -87,12 +87,14 @@ the spoken words of \S\ref{sec:human}.
 For a recipient with X25519 key $X$ and ML-KEM-1024 key $\mathit{ek}$, the sender computes
 $e \leftarrow \$$, $E = eG$, $\mathit{ss}_x = eX$ (rejecting an all-zero output),
 $(\mathit{ct},\mathit{ss}_m) = \mathrm{Encaps}(\mathit{ek})$, and
-\[ \mathit{master} = \mathrm{HMAC\text{-}SHA256}(\texttt{"HC640 v3 hybrid"},\ \mathit{ss}_m \,\|\, \mathit{ss}_x \,\|\, E \,\|\, X). \]
-This follows the X-Wing combiner \cite{xwing}, which omits the ML-KEM ciphertext from the hash. That
-omission does not follow from IND-CCA alone: it relies on ML-KEM's Fujisaki--Okamoto transform giving
-ciphertext second-preimage resistance (C2PRI), which holds in the random-oracle model \cite{c2pri}.
-X-Wing's proof covers ML-KEM-768 with SHA3-256; we rely on the same argument for ML-KEM-1024 with
-HMAC-SHA256 modelled as a random oracle, which that proof does not directly cover.
+\[ \mathit{master} = \mathrm{HMAC\text{-}SHA256}(\texttt{"HC640 v4 hybrid"},\ \mathit{ss}_m \,\|\, \mathit{ss}_x \,\|\, \mathit{ct} \,\|\, E \,\|\, X). \]
+Every input has fixed length, so the concatenation is unambiguous. Hashing both shared secrets and both
+ciphertexts is the generic parallel combiner of Giacon, Heuer and Poettering \cite{ghp}: with the hash
+modelled as a random oracle, the result is IND-CCA if either component KEM is. An earlier version
+followed X-Wing \cite{xwing} and left $\mathit{ct}$ out. That shortcut does not follow from IND-CCA
+alone; it relies on ML-KEM's ciphertext second-preimage resistance (C2PRI) \cite{c2pri}, and X-Wing's
+proof covers ML-KEM-768 with SHA3-256, not ML-KEM-1024 with HMAC-SHA256. Hashing the extra 1\,568 bytes
+costs a few microseconds and removes the dependence.
 
 \subsection{Cipher cascade}\label{sec:cascade}
 From $\mathit{master}$ we derive independent keys $k_x, k_4$ with HMAC-SHA256 and labels. The default
@@ -299,6 +301,7 @@ AI coding assistant. State this as your venue and conscience require, and list a
 \bibitem{fips203} NIST. \emph{FIPS 203: Module-Lattice-Based Key-Encapsulation Mechanism Standard}. August 2024. doi:10.6028/NIST.FIPS.203.
 \bibitem{fips204} NIST. \emph{FIPS 204: Module-Lattice-Based Digital Signature Standard}. August 2024. doi:10.6028/NIST.FIPS.204.
 \bibitem{xwing} M.~Barbosa, D.~Connolly, J.~Duarte, A.~Kaiser, P.~Schwabe, K.~Varner, B.~Westerbaan. \emph{X-Wing: The Hybrid KEM You've Been Looking For}. IACR Communications in Cryptology 1(1), 2024. doi:10.62056/a3qj89n4e.
+\bibitem{ghp} F.~Giacon, F.~Heuer, B.~Poettering. \emph{KEM Combiners}. PKC 2018, LNCS 10769, pp.~190--218. doi:10.1007/978-3-319-76578-5\_7.
 \bibitem{c2pri} D.~Connolly, K.~H\"ovelmanns, A.~H\"ulsing, S.~Kousidis, M.~Meijers. \emph{Starfighters --- on the General Applicability of X-Wing}. IACR ePrint 2025/1397.
 \bibitem{chacha} D.~J.~Bernstein. \emph{ChaCha, a variant of Salsa20}. Workshop Record of SASC 2008, pp.~1--6.
 \bibitem{rfc8439} Y.~Nir, A.~Langley. \emph{ChaCha20 and Poly1305 for IETF Protocols}. RFC 8439, June 2018. doi:10.17487/RFC8439.

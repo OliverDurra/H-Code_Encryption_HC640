@@ -1,9 +1,15 @@
 //! Post-quantum public-key mode: hybrid ML-KEM-1024 (NIST FIPS 203, category 5) + X25519.
 //!
 //! The sender encapsulates to the recipient's public key with *both* algorithms and
-//! combines the two shared secrets (X-Wing-style combiner):
+//! combines both shared secrets AND both ciphertexts:
 //!
-//!   master = HMAC-SHA256("HC640 v3 hybrid", ss_mlkem || ss_x25519 || eph_x25519_pub || recipient_x25519_pub)
+//!   master = HMAC-SHA256("HC640 v4 hybrid", ss_mlkem || ss_x25519 || mlkem_ct || eph_x25519_pub || recipient_x25519_pub)
+//!
+//! Hashing every ciphertext is the generic parallel combiner (Giacon, Heuer, Poettering, PKC 2018):
+//! with the hash as a random oracle the result is IND-CCA if EITHER component is. The v3 combiner
+//! followed X-Wing and left the ML-KEM ciphertext out, which is only safe under X-Wing's extra
+//! ciphertext-second-preimage (C2PRI) argument, proven for ML-KEM-768 with SHA3-256, not for this
+//! construction. All inputs are fixed length, so the concatenation is unambiguous.
 //!
 //! An attacker must break ML-KEM *and* X25519 to recover the key: a quantum computer
 //! breaks X25519 but not ML-KEM; an unexpected flaw in the newer ML-KEM is still covered
@@ -420,9 +426,10 @@ impl PublicKey {
     }
 }
 
-fn combine(ss_m: &[u8], ss_x: &[u8; 32], eph_pub: &[u8; 32], recip_pub: &[u8; 32]) -> [u8; 32] {
-    let mut m = Hmac::<Sha256>::new_from_slice(b"HC640 v3 hybrid").unwrap();
-    for part in [ss_m, ss_x, eph_pub, recip_pub] {
+fn combine(ss_m: &[u8], ss_x: &[u8; 32], ct_m: &[u8], eph_pub: &[u8; 32], recip_pub: &[u8; 32]) -> [u8; 32] {
+    debug_assert_eq!(ct_m.len(), HEADER_LEN - X_LEN);
+    let mut m = Hmac::<Sha256>::new_from_slice(b"HC640 v4 hybrid").unwrap();
+    for part in [ss_m, ss_x, ct_m, eph_pub, recip_pub] {
         m.update(part);
     }
     m.finalize().into_bytes().into()
@@ -440,7 +447,7 @@ pub fn encapsulate(pk: &PublicKey) -> Result<(Vec<u8>, [u8; 32]), String> {
     let (ct, ss_m) = ek.encapsulate();
     let mut header = eph_pub.to_vec();
     header.extend_from_slice(&ct);
-    Ok((header, combine(&ss_m, &ss_x, &eph_pub, &pk.x)))
+    Ok((header, combine(&ss_m, &ss_x, &ct, &eph_pub, &pk.x)))
 }
 
 pub fn decapsulate(sk: &SecretKey, header: &[u8]) -> Result<[u8; 32], String> {
@@ -457,9 +464,10 @@ pub fn decapsulate(sk: &SecretKey, header: &[u8]) -> Result<[u8; 32], String> {
     let (dk, _) = MlKem1024::from_seed(&sk.seed.into());
     // ML-KEM decapsulation never fails: a tampered ciphertext yields a pseudorandom
     // key (implicit rejection), which then fails the HMAC check.
-    let ss_m = dk.decapsulate_slice(&header[X_LEN..]).map_err(|_| "bad ML-KEM ciphertext length")?;
+    let ct_m = &header[X_LEN..];
+    let ss_m = dk.decapsulate_slice(ct_m).map_err(|_| "bad ML-KEM ciphertext length")?;
     let recip_pub = x25519(sk.x, X25519_BASEPOINT_BYTES);
-    Ok(combine(&ss_m, &ss_x, &eph_pub, &recip_pub))
+    Ok(combine(&ss_m, &ss_x, ct_m, &eph_pub, &recip_pub))
 }
 
 #[cfg(test)]
@@ -555,5 +563,31 @@ mod tests {
             t[i] ^= 1;
             assert_ne!(decapsulate(&sk, &t).ok(), Some(k), "byte {i}");
         }
+    }
+
+    #[test]
+    fn combiner_binds_mlkem_ciphertext() {
+        // Same shared secrets, different ML-KEM ciphertext: the key must change. This is what
+        // removes the reliance on ML-KEM's C2PRI property (v3 combiner omitted the ciphertext).
+        let (ss_m, ss_x, eph, x) = ([1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]);
+        let ct = vec![5u8; HEADER_LEN - X_LEN];
+        let mut ct2 = ct.clone();
+        ct2[HEADER_LEN - X_LEN - 1] ^= 1;
+        assert_ne!(combine(&ss_m, &ss_x, &ct, &eph, &x), combine(&ss_m, &ss_x, &ct2, &eph, &x));
+    }
+
+    #[test]
+    fn combiner_known_answer() {
+        // Pins the v4 combiner so any change to its inputs or order is caught.
+        let ct: Vec<u8> = (0..(HEADER_LEN - X_LEN)).map(|i| i as u8).collect();
+        let k = combine(&[0x11; 32], &[0x22; 32], &ct, &[0x33; 32], &[0x44; 32]);
+        let mut m = Hmac::<Sha256>::new_from_slice(b"HC640 v4 hybrid").unwrap();
+        let mut msg = vec![0x11u8; 32];
+        msg.extend([0x22u8; 32]);
+        msg.extend(&ct);
+        msg.extend([0x33u8; 32]);
+        msg.extend([0x44u8; 32]);
+        m.update(&msg);
+        assert_eq!(k, <[u8; 32]>::from(m.finalize().into_bytes()));
     }
 }
