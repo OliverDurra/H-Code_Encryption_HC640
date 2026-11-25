@@ -1,5 +1,6 @@
 use hc640::format::{self, KdfParams, KeyKind, Secret, Style, SALT};
 use hc640::pq;
+use hc640::stream;
 use hc640::suite::Suite;
 use hc640::pairing;
 use hc640::trust;
@@ -31,7 +32,14 @@ PAIRING (hotel key cards: a fresh spoken challenge every time, with a duress ans
   --duress-passphrase-file PATH   set the duress passphrase from a file (pair create/accept)
   hc640 encrypt <SECRET> [--sign YOU.sec] [--style text|ascii|html]
                                         [--suite cascade|hc640]   stdin -> stdout
-  hc640 decrypt <SECRET> [--from THEM.pub]                      stdin -> stdout
+  hc640 decrypt <SECRET> [--from THEM.pub] [--out FILE]         stdin -> stdout (or FILE)
+
+LARGE FILES:
+  --style binary          encrypt as a chunked binary stream (64 KiB chunks, constant memory,
+                          any size). decrypt detects streams automatically.
+  --out FILE              (decrypt) write to FILE.tmp and rename only after everything verifies.
+                          Without --out, stream output goes to stdout as chunks verify: if decrypt
+                          exits non-zero, discard what it wrote.
 
 CIPHER SUITE (encrypt; decrypt reads it from the message):
   --suite cascade         XChaCha20-Poly1305 + XHC640-Poly1305, independent keys (default)
@@ -284,6 +292,8 @@ fn main() {
     let mut signer: Option<pq::SecretKey> = None;
     let mut from: Option<pq::PublicKey> = None;
     let mut style = Style::Text;
+    let mut binary = false;
+    let mut out_path: Option<String> = None;
     let mut suite = Suite::Cascade;
     let mut it = args.iter().skip(1);
     while let Some(a) = it.next() {
@@ -340,11 +350,19 @@ fn main() {
             }
             "--style" => {
                 style = match val().as_str() {
+                    "binary" => {
+                        binary = true;
+                        Style::Text
+                    }
                     "text" => Style::Text,
                     "ascii" => Style::Ascii,
                     "html" => Style::Html,
                     s => die(&format!("unknown style {s}")),
                 };
+                None
+            }
+            "--out" => {
+                out_path = Some(val());
                 None
             }
             "--answer" => {
@@ -655,8 +673,6 @@ fn main() {
                     eprintln!("hc640: warning: password is under 12 characters; a long passphrase is much safer");
                 }
             }
-            let mut input = Vec::new();
-            std::io::stdin().read_to_end(&mut input).unwrap();
             let salt: [u8; SALT] = random();
             if from.is_some() {
                 die("--from is for decrypting; to sign, use --sign YOU.sec");
@@ -674,16 +690,23 @@ fn main() {
             if signer.as_ref().is_some_and(|k| !k.can_sign()) {
                 die("that secret key file is an old format without signing keys; run pq-keygen again");
             }
-            let syms = format::seal_with(suite, secret(&src), &random(), &salt, KdfParams::default(), &input, signer.as_ref())
-                .unwrap_or_else(|e| die(&e));
-            out.write_all(format::render(&syms, style).as_bytes()).unwrap();
+            if binary {
+                let stdin = std::io::stdin().lock();
+                let w = std::io::BufWriter::with_capacity(1 << 20, &mut out);
+                stream::encrypt(secret(&src), &salt, KdfParams::default(), suite, stream::DEFAULT_CHUNK_LOG2, signer.as_ref(), stdin, w)
+                    .unwrap_or_else(|e| die(&e));
+            } else {
+                let mut input = Vec::new();
+                std::io::stdin().read_to_end(&mut input).unwrap();
+                let syms = format::seal_with(suite, secret(&src), &random(), &salt, KdfParams::default(), &input, signer.as_ref())
+                    .unwrap_or_else(|e| die(&e));
+                out.write_all(format::render(&syms, style).as_bytes()).unwrap();
+            }
         }
         "decrypt" => {
-            let mut input = Vec::new();
-            std::io::stdin().read_to_end(&mut input).unwrap();
-            let text = String::from_utf8(input).unwrap_or_else(|_| die("input is not UTF-8"));
-            let syms = format::parse(&text).unwrap_or_else(|e| die(&e));
-            // Catch key/password mismatch before prompting for anything.
+            if signer.is_some() {
+                die("--sign is for encrypting; to check the sender, use --from THEM.pub");
+            }
             let gave = match &src {
                 Some(Src::Password(_) | Src::PromptPassword) => KeyKind::Password,
                 Some(Src::Key(_)) => KeyKind::Key,
@@ -691,19 +714,74 @@ fn main() {
                 Some(Src::Recipient(_)) => die("decrypt with --identity YOUR.sec; --to is for encrypting"),
                 None => die("missing secret (--password, --key, --identity, ...)"),
             };
-            match format::key_kind(&syms) {
-                Ok(k) if k == gave => {}
-                Ok(KeyKind::Password) => die("this message was encrypted with a password; use --password"),
-                Ok(KeyKind::Key) => die("this message was encrypted with a key; use --key or --key-file"),
-                Ok(KeyKind::PublicKey) => die("this message was encrypted to a public key; use --identity"),
-                Err(e) => die(&e),
+            let mismatch = |k: KeyKind| match k {
+                KeyKind::Password => die("this message was encrypted with a password; use --password"),
+                KeyKind::Key => die("this message was encrypted with a key; use --key or --key-file"),
+                KeyKind::PublicKey => die("this message was encrypted to a public key; use --identity"),
+            };
+            let mut stdin = std::io::stdin().lock();
+            // Peek at the start to tell a binary stream from a text message.
+            let mut head = vec![0u8; stream::MAGIC.len() + 2];
+            let mut got = 0;
+            while got < head.len() {
+                match stdin.read(&mut head[got..]) {
+                    Ok(0) => break,
+                    Ok(n) => got += n,
+                    Err(e) => die(&e.to_string()),
+                }
             }
-            let src = resolve(src, false);
-            if signer.is_some() {
-                die("--sign is for encrypting; to check the sender, use --from THEM.pub");
+            head.truncate(got);
+            // Output goes to FILE.tmp and is renamed only on success, or straight to stdout.
+            let tmp = out_path.as_ref().map(|p| format!("{p}.tmp"));
+            let fail = |e: String| -> ! {
+                if let Some(t) = &tmp {
+                    let _ = std::fs::remove_file(t);
+                }
+                die(&e)
+            };
+            let mut sink: Box<dyn Write> = match &tmp {
+                Some(t) => {
+                    let _ = std::fs::remove_file(t);
+                    let mut o = std::fs::OpenOptions::new();
+                    o.write(true).create_new(true);
+                    #[cfg(unix)]
+                    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+                    Box::new(std::io::BufWriter::new(o.open(t).unwrap_or_else(|e| die(&format!("{t}: {e}")))))
+                }
+                None => Box::new(std::io::BufWriter::with_capacity(1 << 20, &mut out)),
+            };
+            let (signer_fp, verified) = if stream::is_stream(&head) {
+                let k = head.get(stream::MAGIC.len() + 1).and_then(|b| format::kind_of_kdf_byte(*b));
+                if let Some(k) = k {
+                    if k != gave {
+                        mismatch(k);
+                    }
+                }
+                let src = resolve(src, false);
+                let input = std::io::Cursor::new(head).chain(stdin);
+                let info = stream::decrypt(secret(&src), from.as_ref(), input, &mut sink).unwrap_or_else(|e| fail(e));
+                (info.signer, info.verified)
+            } else {
+                let mut input = head;
+                stdin.read_to_end(&mut input).unwrap_or_else(|e| fail(e.to_string()));
+                let text = String::from_utf8(input).unwrap_or_else(|_| fail("input is not UTF-8 text or an HC640 stream".into()));
+                let syms = format::parse(&text).unwrap_or_else(|e| fail(e));
+                match format::key_kind(&syms) {
+                    Ok(k) if k == gave => {}
+                    Ok(k) => mismatch(k),
+                    Err(e) => fail(e),
+                }
+                let src = resolve(src, false);
+                let o = format::open_verified(secret(&src), &syms, from.as_ref()).unwrap_or_else(|e| fail(e));
+                sink.write_all(&o.plaintext).unwrap_or_else(|e| fail(e.to_string()));
+                (o.signer, o.verified)
+            };
+            sink.flush().unwrap_or_else(|e| fail(e.to_string()));
+            drop(sink);
+            if let (Some(t), Some(p)) = (&tmp, &out_path) {
+                std::fs::rename(t, p).unwrap_or_else(|e| fail(format!("{p}: {e}")));
             }
-            let o = format::open_verified(secret(&src), &syms, from.as_ref()).unwrap_or_else(|e| die(&e));
-            match (o.signer, o.verified) {
+            match (signer_fp, verified) {
                 (Some(fp), true) => eprintln!("hc640: good signature from {}{}", pq::fingerprint_glyphs(&fp), trust_note(&fp)),
                 (Some(fp), false) => eprintln!(
                     "hc640: WARNING: signed by {} but NOT verified (pass --from THEM.pub to check)",
@@ -711,7 +789,6 @@ fn main() {
                 ),
                 (None, _) => {}
             }
-            out.write_all(&o.plaintext).unwrap();
         }
         _ => {
             eprint!("{USAGE}");

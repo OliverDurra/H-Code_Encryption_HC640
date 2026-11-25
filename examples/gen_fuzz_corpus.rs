@@ -51,5 +51,10 @@ fn main() {
     let mut sb = vec![0u8; 32 + 24 + 2];
     sb.extend_from_slice(b"some plaintext");
     put("suite", "seed", &sb);
+    for (name, len, chunk) in [("empty", 0usize, 10u8), ("small", 100, 10), ("multi", 3000, 10)] {
+        let mut out = Vec::new();
+        hc640::stream::encrypt(Secret::Key(&key), &s, fast, suite::Suite::Cascade, chunk, None, &vec![7u8; len][..], &mut out).unwrap();
+        put("stream", name, &out);
+    }
     eprintln!("corpus written to fuzz/corpus/");
 }

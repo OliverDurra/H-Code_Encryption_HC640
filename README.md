@@ -151,6 +151,32 @@ opt-out, and HC640 warns every time an unprotected key is used.
 `--password-file PATH` reads the password from a file, for scripts. There is no
 `--password VALUE` flag on purpose: command-line arguments leak into shell history and `ps`.
 
+## Large files (streaming)
+
+```sh
+hc640 encrypt --to bob.pub --sign alice.sec --style binary < video.mp4 > video.hc640
+hc640 decrypt --identity bob.sec --from alice.pub --out video.mp4 < video.hc640
+```
+
+`--style binary` writes a chunked stream: 64 KiB chunks, each sealed with the chosen suite (cascade by
+default), and constant memory at any size. Measured: a 1 GiB file round-tripped with a matching SHA-256 at
+**14.6 MiB peak memory**, about 13 MB/s each way (HC640's speed). Overhead is 32 bytes per 64 KiB (0.05%).
+
+| Attack | Why it fails |
+|---|---|
+| Reorder chunks | chunk index is in the nonce and the AAD |
+| Drop the last chunk / truncate | the last chunk must carry the "final" flag |
+| Append data | the real final chunk is no longer last |
+| Splice chunks between files | every chunk's AAD includes the SHA-256 of its own header |
+| Strip the signature | the signed flag is in the header; the final chunk would sit in the wrong place |
+
+Signed streams sign the header plus the SHA-256 of the whole plaintext (hybrid ML-DSA-65 + Ed25519), in a
+trailer checked at the end. **Use `--out FILE`:** output goes to `FILE.tmp` and is renamed only after
+every chunk and the signature verify, so a tampered stream leaves nothing behind. Without `--out`, plaintext
+goes to stdout as each chunk verifies. That's needed for piping, but if `decrypt` exits non-zero, discard
+what it wrote. `decrypt` detects streams automatically. Glyph and ASCII text stay for messages: for big
+files they'd be 1.3–2.6× larger.
+
 ## XHC640-Poly1305 vs XChaCha20-Poly1305
 
 Measured on this machine (`cargo run --release --example bench`):
@@ -204,9 +230,9 @@ Measured on this machine (`cargo run --release --example bench`):
 
 ## Fuzzing
 
-Nine libFuzzer targets in `fuzz/` cover every parser of untrusted input: message text and raw message bytes,
+Ten libFuzzer targets in `fuzz/` cover every parser of untrusted input: message text and raw message bytes,
 glyph decoding, public and secret key files (including the protected-file parser), the XHC640-Poly1305 and
-cascade AEADs, pairing invitations and records, and typed words. Besides "must not crash", the targets check
+cascade AEADs, pairing invitations and records, typed words, and binary streams. Besides "must not crash", the targets check
 properties: seal→open round-trips, a flipped byte is always rejected, a random tag is never accepted, a failed
 open leaves the buffer untouched, and anything that parses re-serialises identically.
 
@@ -234,7 +260,7 @@ X25519 key used to load, and only failed at encryption time. Sources and SHA-256
 
 ## Known gaps (from comparing with DataLock)
 
-- Whole message is held in memory (no chunked streaming).
+- Text-form messages (glyph/ASCII) are still held in memory; use `--style binary` for large files.
 - One recipient per message.
 - No hardware key storage (DataLock has PKCS#11; TPM is a design target there too).
 - Memory wiping is best effort: copies the compiler or OS makes (swap, registers) aren't covered.

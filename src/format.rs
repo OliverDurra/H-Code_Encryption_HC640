@@ -136,6 +136,70 @@ pub fn seal_signed(
     seal_with(Suite::Cascade, secret, nonce, salt, kdf, plaintext, signer)
 }
 
+/// The key-setup block shared by messages and streams: kdf byte || params, and the master key.
+pub(crate) fn kdf_block(secret: Secret, salt: &[u8; SALT], kdf: KdfParams) -> Result<(Vec<u8>, [u8; KEY]), String> {
+    let mut b = Vec::new();
+    let master = match secret {
+        Secret::Key(k) => {
+            b.push(KDF_RAW);
+            *k
+        }
+        Secret::Password(pw) => {
+            b.push(KDF_ARGON2ID);
+            b.extend_from_slice(&kdf.m_cost_kib.to_be_bytes());
+            b.extend_from_slice(&kdf.t_cost.to_be_bytes());
+            b.push(kdf.lanes);
+            b.extend_from_slice(salt);
+            password_to_key(pw, salt, kdf)?
+        }
+        Secret::Recipient(pk) => {
+            b.push(KDF_HYBRID_PQ);
+            let (header, master) = pq::encapsulate(pk)?;
+            b.extend_from_slice(&header);
+            master
+        }
+        Secret::Identity(_) => return Err("encrypt to a public key, not with a secret key".into()),
+    };
+    Ok((b, master))
+}
+
+/// Length of the params that follow a kdf byte, or None if unknown.
+pub(crate) fn kdf_params_len(kdf_byte: u8) -> Option<usize> {
+    match kdf_byte {
+        KDF_RAW => Some(0),
+        KDF_ARGON2ID => Some(ARGON_PARAMS_LEN),
+        KDF_HYBRID_PQ => Some(pq::HEADER_LEN),
+        _ => None,
+    }
+}
+
+/// Recover the master key from a kdf block (kdf byte followed by its params).
+pub(crate) fn kdf_open(block: &[u8], secret: Secret) -> Result<[u8; KEY], String> {
+    let kdf_byte = *block.first().ok_or("message too short")?;
+    let params = &block[1..];
+    match (kdf_byte, secret) {
+        (KDF_RAW, Secret::Key(k)) => Ok(*k),
+        (KDF_ARGON2ID, Secret::Password(pw)) => {
+            let p = params.get(..ARGON_PARAMS_LEN).ok_or("message too short")?;
+            let kdf = KdfParams {
+                m_cost_kib: u32::from_be_bytes(p[0..4].try_into().unwrap()),
+                t_cost: u32::from_be_bytes(p[4..8].try_into().unwrap()),
+                lanes: p[8],
+            };
+            if kdf.m_cost_kib > MAX_M_COST_KIB || kdf.t_cost > MAX_T_COST || kdf.lanes > MAX_LANES {
+                return Err("message asks for unreasonably expensive password hashing; refusing".into());
+            }
+            let salt: [u8; SALT] = p[9..].try_into().unwrap();
+            password_to_key(pw, &salt, kdf)
+        }
+        (KDF_HYBRID_PQ, Secret::Identity(sk)) => pq::decapsulate(sk, params.get(..pq::HEADER_LEN).ok_or("message too short")?),
+        (KDF_RAW, _) => Err("this message was encrypted with a key; use --key".into()),
+        (KDF_ARGON2ID, _) => Err("this message was encrypted with a password; use --password".into()),
+        (KDF_HYBRID_PQ, _) => Err("this message was encrypted to a public key; use --identity".into()),
+        (k, _) => Err(format!("unknown key type {k}")),
+    }
+}
+
 pub fn seal_with(
     suite: Suite,
     secret: Secret,
@@ -146,27 +210,8 @@ pub fn seal_with(
     signer: Option<&pq::SecretKey>,
 ) -> Result<Vec<Symbol>, String> {
     let mut msg = vec![VERSION];
-    let master = match secret {
-        Secret::Key(k) => {
-            msg.push(KDF_RAW);
-            *k
-        }
-        Secret::Password(pw) => {
-            msg.push(KDF_ARGON2ID);
-            msg.extend_from_slice(&kdf.m_cost_kib.to_be_bytes());
-            msg.extend_from_slice(&kdf.t_cost.to_be_bytes());
-            msg.push(kdf.lanes);
-            msg.extend_from_slice(salt);
-            password_to_key(pw, salt, kdf)?
-        }
-        Secret::Recipient(pk) => {
-            msg.push(KDF_HYBRID_PQ);
-            let (header, master) = pq::encapsulate(pk)?;
-            msg.extend_from_slice(&header);
-            master
-        }
-        Secret::Identity(_) => return Err("encrypt to a public key, not with a secret key".into()),
-    };
+    let (block, master) = kdf_block(secret, salt, kdf)?;
+    msg.extend_from_slice(&block);
     msg.extend_from_slice(nonce);
     msg.push(suite as u8);
     let body = msg.len();
@@ -186,6 +231,16 @@ pub fn seal_with(
     Ok(glyph::bytes_to_symbols(&msg))
 }
 
+/// Key kind for a raw kdf byte (used by streams).
+pub fn kind_of_kdf_byte(b: u8) -> Option<KeyKind> {
+    match b {
+        KDF_RAW => Some(KeyKind::Key),
+        KDF_ARGON2ID => Some(KeyKind::Password),
+        KDF_HYBRID_PQ => Some(KeyKind::PublicKey),
+        _ => None,
+    }
+}
+
 pub fn key_kind(syms: &[Symbol]) -> Result<KeyKind, String> {
     let msg = glyph::symbols_to_bytes(syms)?;
     match msg.get(..2) {
@@ -198,7 +253,7 @@ pub fn key_kind(syms: &[Symbol]) -> Result<KeyKind, String> {
     }
 }
 
-fn signed_data(header: &[u8], fp: &[u8], message: &[u8]) -> Vec<u8> {
+pub(crate) fn signed_data(header: &[u8], fp: &[u8], message: &[u8]) -> Vec<u8> {
     [header, fp, message].concat()
 }
 
@@ -217,30 +272,8 @@ pub fn open_verified(secret: Secret, syms: &[Symbol], from: Option<&pq::PublicKe
     if msg[0] != VERSION {
         return Err(format!("unsupported HC640 version {} (expected {VERSION})", msg[0]));
     }
-    let (master, header) = match (msg[1], secret) {
-        (KDF_RAW, Secret::Key(k)) => (*k, 2),
-        (KDF_ARGON2ID, Secret::Password(pw)) => {
-            let p = msg.get(2..2 + ARGON_PARAMS_LEN).ok_or("message too short")?;
-            let kdf = KdfParams {
-                m_cost_kib: u32::from_be_bytes(p[0..4].try_into().unwrap()),
-                t_cost: u32::from_be_bytes(p[4..8].try_into().unwrap()),
-                lanes: p[8],
-            };
-            if kdf.m_cost_kib > MAX_M_COST_KIB || kdf.t_cost > MAX_T_COST || kdf.lanes > MAX_LANES {
-                return Err("message asks for unreasonably expensive password hashing; refusing".into());
-            }
-            let salt: [u8; SALT] = p[9..].try_into().unwrap();
-            (password_to_key(pw, &salt, kdf)?, 2 + ARGON_PARAMS_LEN)
-        }
-        (KDF_HYBRID_PQ, Secret::Identity(sk)) => {
-            let h = msg.get(2..2 + pq::HEADER_LEN).ok_or("message too short")?;
-            (pq::decapsulate(sk, h)?, 2 + pq::HEADER_LEN)
-        }
-        (KDF_RAW, _) => return Err("this message was encrypted with a key; use --key".into()),
-        (KDF_ARGON2ID, _) => return Err("this message was encrypted with a password; use --password".into()),
-        (KDF_HYBRID_PQ, _) => return Err("this message was encrypted to a public key; use --identity".into()),
-        (k, _) => return Err(format!("unknown key type {k}")),
-    };
+    let header = 2 + kdf_params_len(msg[1]).ok_or_else(|| format!("unknown key type {}", msg[1]))?;
+    let master = kdf_open(msg.get(1..header).ok_or("message too short")?, secret)?;
     if msg.len() < header + NONCE + 1 + TAG {
         return Err("message too short".into());
     }
