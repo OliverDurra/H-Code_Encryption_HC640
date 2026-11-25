@@ -7,8 +7,10 @@ license = "MIT"
 
 [dependencies]
 argon2 = "0.5"
+ed25519-dalek = "3.0.0"
 getrandom = "0.2"
 hmac = "0.12"
+ml-dsa = "0.1.2"
 ml-kem = { version = "0.3", features = ["getrandom"] }
 rpassword = "7"
 sha2 = "0.10"

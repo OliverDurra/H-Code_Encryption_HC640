@@ -16,6 +16,7 @@
 | Tamper detection | Encrypt-then-MAC, HMAC-SHA256 (32-byte tag), checked before decrypting |
 | Password keys | Argon2id, 64 MiB, 3 passes, random 16-byte salt; params stored in the message |
 | Post-quantum public keys | Hybrid ML-KEM-768 (FIPS 203) + X25519, secrets combined with HMAC-SHA256 |
+| Signatures | Hybrid ML-DSA-65 (FIPS 204) + Ed25519, both must verify; sign-then-encrypt, bound to the envelope |
 | Subkeys | enc and MAC keys derived from the master key via HMAC-SHA256 |
 | Output | 640 hieroglyphs (U+13000–U+1327F), 8 bytes → 7 glyphs (9.14 bits/glyph) |
 
@@ -37,6 +38,11 @@ echo "hello" | $B encrypt --key $K --style html > msg.html
 $B pq-keygen alice                                   # alice.pub (share) + alice.sec (keep private)
 echo "hello" | $B encrypt --to alice.pub > msg.txt
 $B decrypt --identity alice.sec < msg.txt
+
+# Signed (Alice signs, Bob checks it came from Alice)
+echo "hello" | $B encrypt --to bob.pub --sign alice.sec > msg.txt
+$B decrypt --identity bob.sec --from alice.pub < msg.txt
+$B fingerprint alice.pub     # compare with Alice in person / by phone before trusting her .pub
 ```
 
 `--password-file PATH` reads the password from a file, for scripts. There is no
@@ -48,7 +54,12 @@ $B decrypt --identity alice.sec < msg.txt
   Grover's algorithm cuts a 256-bit key to ~128-bit strength, still out of reach.
 - Public-key mode uses a hybrid: ML-KEM-768 *and* X25519. Breaking it takes breaking both.
 - Cost: a post-quantum message carries ~1050 extra glyphs (the 1088-byte ML-KEM ciphertext).
-- No signatures yet: anyone with your `.pub` can send you a message, and you can't tell who sent it.
+- Signatures: hybrid ML-DSA-65 + Ed25519. A forger must break both.
+- Cost: a signature adds ~2,975 glyphs (ML-DSA-65 signatures are 3,309 bytes). A signed post-quantum
+  "hi" is ~4,000 glyphs vs ~1,030 unsigned and 49 with a shared key.
+- Trust: a signature proves the message came from whoever holds that `.sec`. It can't prove the
+  `.pub` you have is really theirs. Check the fingerprint with them directly.
+- Old `HC640-*-1` key files still encrypt/decrypt but can't sign; make new keys with `pq-keygen`.
 
 ## Known gaps
 

@@ -9,8 +9,13 @@ HC640 — H-Code Encryption (EXPERIMENTAL, unreviewed; do not protect real data)
 USAGE:
   hc640 keygen                          print a random 256-bit key (64 hex chars)
   hc640 pq-keygen NAME                  make a post-quantum key pair: NAME.pub (share) + NAME.sec (keep)
-  hc640 encrypt <SECRET> [--style text|html]          stdin -> stdout
-  hc640 decrypt <SECRET>                              stdin -> stdout
+  hc640 fingerprint FILE.pub            show a public key's fingerprint (compare it in person)
+  hc640 encrypt <SECRET> [--sign YOU.sec] [--style text|html]   stdin -> stdout
+  hc640 decrypt <SECRET> [--from THEM.pub]                      stdin -> stdout
+
+SIGNATURES (hybrid ML-DSA-65 + Ed25519):
+  --sign YOU.sec          sign the message with your key (works with any SECRET)
+  --from THEM.pub         require a valid signature from this sender, or fail
 
 SECRET (pick one):
   --password              prompt for a password on the terminal (Argon2id, 64 MiB, 3 passes)
@@ -103,6 +108,8 @@ fn main() {
 
     let mut src = None;
     let mut name: Option<String> = None;
+    let mut signer: Option<pq::SecretKey> = None;
+    let mut from: Option<pq::PublicKey> = None;
     let mut style = Style::Text;
     let mut it = args.iter().skip(1);
     while let Some(a) = it.next() {
@@ -117,6 +124,14 @@ fn main() {
                 let s = read_file(&val());
                 Some(Src::Password(s.lines().next().unwrap_or("").to_string()))
             }
+            "--sign" => {
+                signer = Some(pq::SecretKey::from_text(&read_file(&val())).unwrap_or_else(|e| die(&e)));
+                None
+            }
+            "--from" => {
+                from = Some(pq::PublicKey::from_text(&read_file(&val())).unwrap_or_else(|e| die(&e)));
+                None
+            }
             "--style" => {
                 style = match val().as_str() {
                     "text" => Style::Text,
@@ -125,7 +140,7 @@ fn main() {
                 };
                 None
             }
-            _ if cmd == "pq-keygen" && name.is_none() => {
+            _ if matches!(cmd, "pq-keygen" | "fingerprint") && name.is_none() => {
                 name = Some(a.clone());
                 None
             }
@@ -157,6 +172,15 @@ fn main() {
             write_secret_file(&sec_path, &sk.to_text());
             std::fs::write(&pub_path, sk.public().to_text()).unwrap_or_else(|e| die(&format!("{pub_path}: {e}")));
             eprintln!("wrote {pub_path} (share this) and {sec_path} (keep private)");
+            eprintln!("fingerprint: {}", pq::fingerprint_hex(&sk.public().fingerprint().unwrap()));
+        }
+        "fingerprint" => {
+            let path = name.unwrap_or_else(|| die("usage: hc640 fingerprint FILE.pub"));
+            let pk = pq::PublicKey::from_text(&read_file(&path)).unwrap_or_else(|e| die(&e));
+            match pk.fingerprint() {
+                Some(fp) => writeln!(out, "{}", pq::fingerprint_hex(&fp)).unwrap(),
+                None => die("old-format key without signing keys; no fingerprint"),
+            }
         }
         "encrypt" => {
             let src = resolve(src, true);
@@ -174,7 +198,13 @@ fn main() {
             let mut input = Vec::new();
             std::io::stdin().read_to_end(&mut input).unwrap();
             let salt: [u8; SALT] = random();
-            let syms = format::seal(secret(&src), &random(), &salt, KdfParams::default(), &input)
+            if from.is_some() {
+                die("--from is for decrypting; to sign, use --sign YOU.sec");
+            }
+            if signer.as_ref().is_some_and(|k| !k.can_sign()) {
+                die("that secret key file is an old format without signing keys; run pq-keygen again");
+            }
+            let syms = format::seal_signed(secret(&src), &random(), &salt, KdfParams::default(), &input, signer.as_ref())
                 .unwrap_or_else(|e| die(&e));
             out.write_all(format::render(&syms, style).as_bytes()).unwrap();
         }
@@ -199,8 +229,19 @@ fn main() {
                 Err(e) => die(&e),
             }
             let src = resolve(src, false);
-            let pt = format::open(secret(&src), &syms).unwrap_or_else(|e| die(&e));
-            out.write_all(&pt).unwrap();
+            if signer.is_some() {
+                die("--sign is for encrypting; to check the sender, use --from THEM.pub");
+            }
+            let o = format::open_verified(secret(&src), &syms, from.as_ref()).unwrap_or_else(|e| die(&e));
+            match (o.signer, o.verified) {
+                (Some(fp), true) => eprintln!("hc640: good signature from {}", pq::fingerprint_hex(&fp)),
+                (Some(fp), false) => eprintln!(
+                    "hc640: WARNING: signed by {} but NOT verified (pass --from THEM.pub to check)",
+                    pq::fingerprint_hex(&fp)
+                ),
+                (None, _) => {}
+            }
+            out.write_all(&o.plaintext).unwrap();
         }
         _ => {
             eprint!("{USAGE}");

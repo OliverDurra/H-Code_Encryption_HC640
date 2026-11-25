@@ -1,7 +1,15 @@
 //! HC640 message container and renderers.
 //!
-//! Binary (v3):
+//! Binary (v4):
 //!   version (1) || kdf (1) || [kdf params] || nonce (12) || ciphertext || tag (32)
+//!
+//! Plaintext inside the ciphertext:
+//!   0x00 || message                                (unsigned)
+//!   0x01 || signature block (3405) || message      (signed, hybrid ML-DSA-65 + Ed25519)
+//!
+//! Signed data = envelope header (everything before the ciphertext) || signer fingerprint || message.
+//! Binding the header ties the signature to this exact envelope (incl. the recipient's KEM
+//! ciphertext), so a signed message can't be re-encrypted to someone else unnoticed.
 //!
 //!   kdf = 0  raw 256-bit key, no params
 //!   kdf = 1  Argon2id password key: m_cost KiB (u32 BE) || t_cost (u32 BE) || lanes (1) || salt (16)
@@ -29,7 +37,7 @@ use sha2::Sha256;
 type HmacSha256 = Hmac<Sha256>;
 
 pub const MAGIC: &str = "HC640:";
-pub const VERSION: u8 = 3;
+pub const VERSION: u8 = 4;
 pub const TAG: usize = 32;
 pub const SALT: usize = 16;
 
@@ -106,12 +114,33 @@ pub fn password_to_key(password: &[u8], salt: &[u8; SALT], p: KdfParams) -> Resu
 }
 
 /// Encrypt. `salt` and `kdf` are only used for `Secret::Password`.
+/// Result of opening a message.
+#[derive(Debug)]
+pub struct Opened {
+    pub plaintext: Vec<u8>,
+    /// Signer fingerprint, if the message was signed.
+    pub signer: Option<[u8; pq::FP_LEN]>,
+    /// True only if signed AND verified against the expected sender's public key.
+    pub verified: bool,
+}
+
 pub fn seal(
     secret: Secret,
     nonce: &[u8; NONCE],
     salt: &[u8; SALT],
     kdf: KdfParams,
     plaintext: &[u8],
+) -> Result<Vec<Symbol>, String> {
+    seal_signed(secret, nonce, salt, kdf, plaintext, None)
+}
+
+pub fn seal_signed(
+    secret: Secret,
+    nonce: &[u8; NONCE],
+    salt: &[u8; SALT],
+    kdf: KdfParams,
+    plaintext: &[u8],
+    signer: Option<&pq::SecretKey>,
 ) -> Result<Vec<Symbol>, String> {
     let mut msg = vec![VERSION];
     let master = match secret {
@@ -138,6 +167,15 @@ pub fn seal(
     let (enc, mac) = derive_subkeys(&master);
     msg.extend_from_slice(nonce);
     let body = msg.len();
+    match signer {
+        None => msg.push(0),
+        Some(sk) => {
+            let fp = sk.public().fingerprint().ok_or("signing key file has no signing keys")?;
+            let block = sk.sign(&signed_data(&msg, &fp, plaintext))?;
+            msg.push(1);
+            msg.extend_from_slice(&block);
+        }
+    }
     msg.extend_from_slice(plaintext);
     ctr::apply(&Hc640::new(&enc), nonce, &mut msg[body..]);
     let tag = hmac(&mac, &msg).finalize().into_bytes();
@@ -157,7 +195,17 @@ pub fn key_kind(syms: &[Symbol]) -> Result<KeyKind, String> {
     }
 }
 
+fn signed_data(header: &[u8], fp: &[u8], message: &[u8]) -> Vec<u8> {
+    [header, fp, message].concat()
+}
+
+/// Opens without checking who signed it. Use `open_verified` to require a sender.
 pub fn open(secret: Secret, syms: &[Symbol]) -> Result<Vec<u8>, String> {
+    open_verified(secret, syms, None).map(|o| o.plaintext)
+}
+
+/// Opens a message. With `from`, the message MUST be signed by that key or this fails.
+pub fn open_verified(secret: Secret, syms: &[Symbol], from: Option<&pq::PublicKey>) -> Result<Opened, String> {
     const AUTH_FAIL: &str = "authentication failed: wrong key/password or message was tampered with";
     let mut msg = glyph::symbols_to_bytes(syms).map_err(|_| AUTH_FAIL)?;
     if msg.len() < 2 {
@@ -200,7 +248,26 @@ pub fn open(secret: Secret, syms: &[Symbol]) -> Result<Vec<u8>, String> {
     let nonce: [u8; NONCE] = msg[header..header + NONCE].try_into().unwrap();
     let mut pt = msg.split_off(header + NONCE);
     ctr::apply(&Hc640::new(&enc), &nonce, &mut pt);
-    Ok(pt)
+    // `msg` is now exactly the envelope header that was signed.
+    match pt.first() {
+        Some(0) => {
+            if from.is_some() {
+                return Err("message is NOT signed, but a sender (--from) was required".into());
+            }
+            pt.remove(0);
+            Ok(Opened { plaintext: pt, signer: None, verified: false })
+        }
+        Some(1) if pt.len() > pq::SIG_BLOCK_LEN => {
+            let message = pt.split_off(1 + pq::SIG_BLOCK_LEN);
+            let block = &pt[1..];
+            let fp: [u8; pq::FP_LEN] = block[..pq::FP_LEN].try_into().unwrap();
+            if let Some(pk) = from {
+                pk.verify(&signed_data(&msg, &fp, &message), block)?;
+            }
+            Ok(Opened { plaintext: message, signer: Some(fp), verified: from.is_some() })
+        }
+        _ => Err("malformed message payload".into()),
+    }
 }
 
 pub fn render(syms: &[Symbol], style: Style) -> String {
@@ -282,6 +349,62 @@ mod tests {
             t[i] = Symbol((t[i].0 + 1) % 640);
             assert!(open(Secret::Identity(&sk), &t).is_err(), "tamper at glyph {i} not detected");
         }
+    }
+
+    #[test]
+    fn signed_messages() {
+        let alice = pq::SecretKey::generate();
+        let bob = pq::SecretKey::generate();
+        let eve = pq::SecretKey::generate();
+        for pt in [b"".as_slice(), b"Grace and peace to you"] {
+            let syms = seal_signed(Secret::Recipient(&bob.public()), &N, &S, FAST, pt, Some(&alice)).unwrap();
+            // Verified against Alice.
+            let o = open_verified(Secret::Identity(&bob), &syms, Some(&alice.public())).unwrap();
+            assert_eq!(o.plaintext, pt);
+            assert!(o.verified);
+            assert_eq!(o.signer, alice.public().fingerprint());
+            // Claimed to be from Eve: rejected.
+            assert!(open_verified(Secret::Identity(&bob), &syms, Some(&eve.public())).is_err());
+            // No sender given: readable, signer reported, not marked verified.
+            let o = open_verified(Secret::Identity(&bob), &syms, None).unwrap();
+            assert!(!o.verified && o.signer.is_some());
+        }
+        // Signing works with passwords too.
+        let syms = seal_signed(Secret::Password(b"pw"), &N, &S, FAST, b"hi", Some(&alice)).unwrap();
+        assert!(open_verified(Secret::Password(b"pw"), &syms, Some(&alice.public())).unwrap().verified);
+        // Unsigned message when a sender is required: rejected.
+        let syms = seal(Secret::Password(b"pw"), &N, &S, FAST, b"hi").unwrap();
+        assert!(open_verified(Secret::Password(b"pw"), &syms, Some(&alice.public())).unwrap_err().contains("NOT signed"));
+    }
+
+    /// Someone who can decrypt (Bob) re-encrypts Alice's signed message to Carol: signature must break.
+    #[test]
+    fn signature_bound_to_envelope() {
+        let (alice, bob, carol) = (pq::SecretKey::generate(), pq::SecretKey::generate(), pq::SecretKey::generate());
+        let syms = seal_signed(Secret::Recipient(&bob.public()), &N, &S, FAST, b"for Bob only", Some(&alice)).unwrap();
+        // Bob extracts the raw plaintext payload (flag + sig block + message) and re-wraps it.
+        let mut raw = glyph::symbols_to_bytes(&syms).unwrap();
+        let header_len = 2 + pq::HEADER_LEN + NONCE;
+        let master = pq::decapsulate(&bob, &raw[2..2 + pq::HEADER_LEN]).unwrap();
+        let (enc, _) = derive_subkeys(&master);
+        let tag_at = raw.len() - TAG;
+        ctr::apply(&Hc640::new(&enc), &N, &mut raw[header_len..tag_at]);
+        let payload = raw[header_len..tag_at].to_vec();
+
+        let mut fwd = vec![VERSION, KDF_HYBRID_PQ];
+        let (hdr, m2) = pq::encapsulate(&carol.public()).unwrap();
+        fwd.extend_from_slice(&hdr);
+        fwd.extend_from_slice(&N);
+        let body = fwd.len();
+        fwd.extend_from_slice(&payload);
+        let (enc2, mac2) = derive_subkeys(&m2);
+        ctr::apply(&Hc640::new(&enc2), &N, &mut fwd[body..]);
+        let tag = hmac(&mac2, &fwd).finalize().into_bytes();
+        fwd.extend_from_slice(&tag);
+        let fwd = glyph::bytes_to_symbols(&fwd);
+
+        let err = open_verified(Secret::Identity(&carol), &fwd, Some(&alice.public())).unwrap_err();
+        assert!(err.contains("SIGNATURE INVALID"), "{err}");
     }
 
     #[test]

@@ -10,11 +10,17 @@
 //! by X25519.
 //!
 //! Wire header (after version || kdf=2):  eph_x25519_pub (32) || mlkem_ciphertext (1088)
+//!
+//! Signatures: hybrid ML-DSA-65 (NIST FIPS 204) + Ed25519. Both must verify.
+//! Signature block: signer fingerprint (32) || ed25519 sig (64) || ml-dsa-65 sig (3309)
+//! Fingerprint = SHA-256("HC640 fingerprint" || ed25519_pub || mldsa_pub)
 
+use ed25519_dalek::Signer as _;
 use hmac::{Hmac, Mac};
+use ml_dsa::{Keypair as _, MlDsa65};
 use ml_kem::kem::{Decapsulate, Encapsulate, FromSeed, KeyExport, TryKeyInit};
 use ml_kem::{EncapsulationKey, MlKem768};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use x25519_dalek::{x25519, X25519_BASEPOINT_BYTES};
 
 pub const X_LEN: usize = 32;
@@ -23,17 +29,51 @@ pub const EK_LEN: usize = 1184;
 pub const CT_LEN: usize = 1088;
 pub const HEADER_LEN: usize = X_LEN + CT_LEN;
 
-const PUB_PREFIX: &str = "HC640-PUBLIC-1:";
-const SEC_PREFIX: &str = "HC640-SECRET-1:";
+pub const ED_PUB_LEN: usize = 32;
+pub const ED_SIG_LEN: usize = 64;
+pub const DSA_PUB_LEN: usize = 1952;
+pub const DSA_SIG_LEN: usize = 3309;
+pub const FP_LEN: usize = 32;
+pub const SIG_BLOCK_LEN: usize = FP_LEN + ED_SIG_LEN + DSA_SIG_LEN;
+
+/// ML-DSA context string (domain separation, FIPS 204).
+const DSA_CTX: &[u8] = b"HC640 v4 signature";
+
+// v1 files: encryption keys only. v2 files: encryption + signing keys.
+const PUB_PREFIX_V1: &str = "HC640-PUBLIC-1:";
+const SEC_PREFIX_V1: &str = "HC640-SECRET-1:";
+const PUB_PREFIX: &str = "HC640-PUBLIC-2:";
+const SEC_PREFIX: &str = "HC640-SECRET-2:";
+
+struct VerifyKeys {
+    ed: [u8; ED_PUB_LEN],
+    dsa: Vec<u8>,
+}
 
 pub struct PublicKey {
     x: [u8; X_LEN],
     ek: Vec<u8>,
+    verify: Option<VerifyKeys>,
 }
 
 pub struct SecretKey {
     x: [u8; X_LEN],
     seed: [u8; SEED_LEN],
+    /// (ed25519 seed, ml-dsa seed)
+    sign: Option<([u8; 32], [u8; 32])>,
+}
+
+pub fn fingerprint_hex(fp: &[u8; FP_LEN]) -> String {
+    let h = hex(fp);
+    h.as_bytes().chunks(8).map(|c| std::str::from_utf8(c).unwrap()).collect::<Vec<_>>().join(" ")
+}
+
+fn fingerprint(ed: &[u8], dsa: &[u8]) -> [u8; FP_LEN] {
+    let mut h = Sha256::new();
+    h.update(b"HC640 fingerprint");
+    h.update(ed);
+    h.update(dsa);
+    h.finalize().into()
 }
 
 fn random<const N: usize>() -> [u8; N] {
@@ -58,40 +98,123 @@ fn unhex(s: &str) -> Result<Vec<u8>, String> {
 
 impl SecretKey {
     pub fn generate() -> Self {
-        SecretKey { x: random(), seed: random() }
+        SecretKey { x: random(), seed: random(), sign: Some((random(), random())) }
     }
 
     pub fn public(&self) -> PublicKey {
         let (_, ek) = MlKem768::from_seed(&self.seed.into());
-        PublicKey { x: x25519(self.x, X25519_BASEPOINT_BYTES), ek: ek.to_bytes().to_vec() }
+        let verify = self.sign.map(|(ed, dsa)| VerifyKeys {
+            ed: ed25519_dalek::SigningKey::from_bytes(&ed).verifying_key().to_bytes(),
+            dsa: ml_dsa::SigningKey::<MlDsa65>::from_seed(&dsa.into()).verifying_key().encode().to_vec(),
+        });
+        PublicKey { x: x25519(self.x, X25519_BASEPOINT_BYTES), ek: ek.to_bytes().to_vec(), verify }
+    }
+
+    pub fn can_sign(&self) -> bool {
+        self.sign.is_some()
+    }
+
+    /// Returns a signature block: fingerprint || ed25519 sig || ml-dsa sig.
+    pub fn sign(&self, data: &[u8]) -> Result<Vec<u8>, String> {
+        let (ed_seed, dsa_seed) = self.sign.ok_or("this is an old key file without signing keys; run pq-keygen again")?;
+        let fp = self.public().fingerprint().unwrap();
+        let ed = ed25519_dalek::SigningKey::from_bytes(&ed_seed);
+        let dsa = ml_dsa::SigningKey::<MlDsa65>::from_seed(&dsa_seed.into());
+        let mut out = fp.to_vec();
+        out.extend_from_slice(&ed.sign(&[b"HC640 v4 signature".as_slice(), data].concat()).to_bytes());
+        let sig = dsa
+            .expanded_key()
+            .sign_deterministic(data, DSA_CTX)
+            .map_err(|_| "ML-DSA signing failed")?;
+        out.extend_from_slice(&sig.encode());
+        Ok(out)
     }
 
     pub fn to_text(&self) -> String {
-        format!("{SEC_PREFIX}{}{}\n", hex(&self.x), hex(&self.seed))
+        let (ed, dsa) = self.sign.expect("new keys always have signing keys");
+        format!("{SEC_PREFIX}{}{}{}{}\n", hex(&self.x), hex(&self.seed), hex(&ed), hex(&dsa))
     }
 
     pub fn from_text(s: &str) -> Result<Self, String> {
-        let b = unhex(s.trim().strip_prefix(SEC_PREFIX).ok_or("not an HC640 secret key")?)?;
-        if b.len() != X_LEN + SEED_LEN {
+        let s = s.trim();
+        let (b, v2) = if let Some(h) = s.strip_prefix(SEC_PREFIX) {
+            (unhex(h)?, true)
+        } else if let Some(h) = s.strip_prefix(SEC_PREFIX_V1) {
+            (unhex(h)?, false)
+        } else {
+            return Err("not an HC640 secret key".into());
+        };
+        let want = X_LEN + SEED_LEN + if v2 { 64 } else { 0 };
+        if b.len() != want {
             return Err("secret key has wrong length".into());
         }
-        Ok(SecretKey { x: b[..X_LEN].try_into().unwrap(), seed: b[X_LEN..].try_into().unwrap() })
+        let sign = v2.then(|| (b[96..128].try_into().unwrap(), b[128..160].try_into().unwrap()));
+        Ok(SecretKey { x: b[..X_LEN].try_into().unwrap(), seed: b[X_LEN..96].try_into().unwrap(), sign })
     }
 }
 
 impl PublicKey {
+    /// Fingerprint of the signing keys (None for old v1 keys that can't sign).
+    pub fn fingerprint(&self) -> Option<[u8; FP_LEN]> {
+        self.verify.as_ref().map(|v| fingerprint(&v.ed, &v.dsa))
+    }
+
+    /// Checks a signature block. Both Ed25519 and ML-DSA-65 must verify.
+    pub fn verify(&self, data: &[u8], block: &[u8]) -> Result<(), String> {
+        const BAD: &str = "SIGNATURE INVALID: message was not signed by this key or was altered";
+        let v = self.verify.as_ref().ok_or("this public key file has no signing key (old format)")?;
+        if block.len() != SIG_BLOCK_LEN {
+            return Err(BAD.into());
+        }
+        if block[..FP_LEN] != self.fingerprint().unwrap() {
+            return Err(format!(
+                "message was signed by a different key ({})",
+                fingerprint_hex(block[..FP_LEN].try_into().unwrap())
+            ));
+        }
+        let ed_sig = ed25519_dalek::Signature::from_bytes(block[FP_LEN..FP_LEN + ED_SIG_LEN].try_into().unwrap());
+        let ed_ok = ed25519_dalek::VerifyingKey::from_bytes(&v.ed)
+            .and_then(|k| k.verify_strict(&[b"HC640 v4 signature".as_slice(), data].concat(), &ed_sig))
+            .is_ok();
+        let dsa_vk = ml_dsa::VerifyingKey::<MlDsa65>::decode(v.dsa.as_slice().try_into().map_err(|_| BAD)?);
+        let dsa_ok = ml_dsa::Signature::<MlDsa65>::try_from(&block[FP_LEN + ED_SIG_LEN..])
+            .map(|sig| dsa_vk.verify_with_context(data, DSA_CTX, &sig))
+            .unwrap_or(false);
+        if ed_ok && dsa_ok {
+            Ok(())
+        } else {
+            Err(BAD.into())
+        }
+    }
+
     pub fn to_text(&self) -> String {
-        format!("{PUB_PREFIX}{}{}\n", hex(&self.x), hex(&self.ek))
+        let v = self.verify.as_ref().expect("new keys always have signing keys");
+        format!("{PUB_PREFIX}{}{}{}{}\n", hex(&self.x), hex(&self.ek), hex(&v.ed), hex(&v.dsa))
     }
 
     pub fn from_text(s: &str) -> Result<Self, String> {
-        let b = unhex(s.trim().strip_prefix(PUB_PREFIX).ok_or("not an HC640 public key")?)?;
-        if b.len() != X_LEN + EK_LEN {
+        let s = s.trim();
+        let (b, v2) = if let Some(h) = s.strip_prefix(PUB_PREFIX) {
+            (unhex(h)?, true)
+        } else if let Some(h) = s.strip_prefix(PUB_PREFIX_V1) {
+            (unhex(h)?, false)
+        } else {
+            return Err("not an HC640 public key".into());
+        };
+        let want = X_LEN + EK_LEN + if v2 { ED_PUB_LEN + DSA_PUB_LEN } else { 0 };
+        if b.len() != want {
             return Err("public key has wrong length".into());
         }
-        let ek = b[X_LEN..].to_vec();
+        let ek = b[X_LEN..X_LEN + EK_LEN].to_vec();
         EncapsulationKey::<MlKem768>::new_from_slice(&ek).map_err(|_| "invalid ML-KEM public key")?;
-        Ok(PublicKey { x: b[..X_LEN].try_into().unwrap(), ek })
+        let verify = v2.then(|| {
+            let o = X_LEN + EK_LEN;
+            VerifyKeys { ed: b[o..o + ED_PUB_LEN].try_into().unwrap(), dsa: b[o + ED_PUB_LEN..].to_vec() }
+        });
+        if let Some(v) = &verify {
+            ed25519_dalek::VerifyingKey::from_bytes(&v.ed).map_err(|_| "invalid Ed25519 public key")?;
+        }
+        Ok(PublicKey { x: b[..X_LEN].try_into().unwrap(), ek, verify })
     }
 }
 
@@ -150,6 +273,24 @@ mod tests {
         assert_eq!(hdr.len(), HEADER_LEN);
         assert_eq!(decapsulate(&sk2, &hdr).unwrap(), k1);
         assert_ne!(decapsulate(&SecretKey::generate(), &hdr).unwrap(), k1);
+    }
+
+    #[test]
+    fn hybrid_signature() {
+        let sk = SecretKey::generate();
+        let pk = PublicKey::from_text(&sk.public().to_text()).unwrap();
+        let sig = sk.sign(b"Jesus wept").unwrap();
+        assert_eq!(sig.len(), SIG_BLOCK_LEN);
+        pk.verify(b"Jesus wept", &sig).unwrap();
+        assert!(pk.verify(b"Jesus slept", &sig).is_err());
+        // Break only the Ed25519 half, then only the ML-DSA half: each alone must fail.
+        for i in [FP_LEN + 3, FP_LEN + ED_SIG_LEN + 100] {
+            let mut bad = sig.clone();
+            bad[i] ^= 1;
+            assert!(pk.verify(b"Jesus wept", &bad).is_err(), "byte {i}");
+        }
+        let other = SecretKey::generate().public();
+        assert!(other.verify(b"Jesus wept", &sig).unwrap_err().contains("different key"));
     }
 
     #[test]
