@@ -18,7 +18,7 @@
 //! Limits: 2^56 blocks (1 EiB) per message. Nonces may be random: the full 192-bit nonce
 //! must not repeat, and q random nonces collide with probability ~q^2 / 2^193.
 
-use crate::cipher::{Hc640, BATCH, BLOCK};
+use crate::cipher::{Hc640, BLOCK, WIDE};
 use poly1305::universal_hash::{KeyInit, UniversalHash};
 use poly1305::Poly1305;
 
@@ -52,10 +52,10 @@ fn counter_block(inner: &[u8; INNER_NONCE], i: u64) -> [u8; BLOCK] {
 
 /// XOR `data` with keystream blocks starting at counter `start`.
 fn ctr(c: &Hc640, inner: &[u8; INNER_NONCE], start: u64, data: &mut [u8]) {
-    for (g, group) in data.chunks_mut(BLOCK * BATCH).enumerate() {
-        let base = start + (g * BATCH) as u64;
-        let mut ks: [[u8; BLOCK]; BATCH] = core::array::from_fn(|j| counter_block(inner, base + j as u64));
-        c.encrypt_blocks(&mut ks);
+    for (g, group) in data.chunks_mut(BLOCK * WIDE).enumerate() {
+        let base = start + (g * WIDE) as u64;
+        let mut ks: [[u8; BLOCK]; WIDE] = core::array::from_fn(|j| counter_block(inner, base + j as u64));
+        c.encrypt_blocks16(&mut ks);
         group.iter_mut().zip(ks.iter().flatten()).for_each(|(d, k)| *d ^= k);
     }
 }

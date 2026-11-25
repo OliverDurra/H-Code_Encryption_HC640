@@ -45,7 +45,7 @@ and it uses XChaCha20 inside.
 | Checks you have the right person's key | no | spoken fingerprints, challenge/countersign |
 | Duress signal, forward secrecy | no | yes |
 | Several recipients, large files, passwords | no | yes |
-| Speed | ~1 GB/s | ~55 MB/s (HC640's cipher is the bottleneck) |
+| Speed | ~1 GB/s | ~75–90 MB/s with AVX2 (HC640's cipher is the bottleneck) |
 | Track record | 15+ years; WireGuard, TLS, Signal | new; not yet audited |
 
 ### Assurance so far
@@ -57,7 +57,7 @@ and it uses XChaCha20 inside.
 - **Test vectors:** 2,044 Wycheproof cases plus RFC/FIPS vectors for every standard primitive.
 - **Fuzzing:** 11 libFuzzer targets over every parser of untrusted input; found and fixed two bugs.
 - **Constant-time:** HC640's cipher has no lookup tables, checked with a timing-leak test.
-- **Not done yet:** independent audit. HC640 v3 is 4× faster than v2 but still ~20× slower than ChaCha20.
+- **Not done yet:** independent audit. HC640 v3 with AVX2 is about 6× faster than v2 but still ~14× slower than ChaCha20.
 
 ## Quick start
 
@@ -81,7 +81,7 @@ A one-page summary is in [docs/OVERVIEW.md](docs/OVERVIEW.md). The sections belo
 | Block cipher | HC640: 16-round SPN, 128-bit block, 256-bit key |
 | S-box | GF(2^8) inverse + affine map, constant `0xC5`; computed bitsliced via the tower field GF((2^4)^2) (no tables), 8 blocks at a time |
 | Linear layer (v3) | byte permutation `i ← 5i mod 16`, then MixColumns: the MDS matrix circ(2,3,1,1) per 4-byte column. Wide-trail: branch number 5, ≥ 25 active S-boxes per 4 rounds (both proven) |
-| Implementation | the whole cipher runs on the bitsliced state; blocks are transposed once per encryption |
+| Implementation | the whole cipher runs on the bitsliced state; blocks are transposed once per encryption. 16 blocks per pass on 256-bit lanes, compiled for AVX2 and chosen at runtime (portable fallback, identical output) |
 | Key schedule | 256-bit Feistel; round function = 2 key-less HC640 rounds + constant |
 | AEAD | **XHC640-Poly1305**: 24-byte random-safe nonce, 16-byte tag, associated data. Spec: [docs/SPEC.md](docs/SPEC.md) |
 | Suites | `cascade` (default): XChaCha20-Poly1305 then XHC640-Poly1305, keys from HMAC-SHA256(master, label), both tags must verify. `hc640`: XHC640-Poly1305 only. The suite byte is authenticated, so it can't be downgraded. |
@@ -293,12 +293,14 @@ Measured on this machine (`cargo run --release --example bench`):
 
 | Message | XHC640-Poly1305 | XChaCha20-Poly1305 | Gap |
 |---|---|---|---|
-| 64 B | 3.1 MB/s | 35 MB/s | 11× |
-| 1 KiB | 30 MB/s | 431 MB/s | 14× |
-| 64 KiB | 61 MB/s | 1,231 MB/s | 20× |
-| 16 MiB | 55 MB/s | 1,065 MB/s | 19× |
+| 64 B | 2.9 MB/s | 38 MB/s | 13× |
+| 1 KiB | 35 MB/s | 446 MB/s | 13× |
+| 64 KiB | 90 MB/s | 1,274 MB/s | 14× |
+| 16 MiB | 68 MB/s | 1,041 MB/s | 15× |
 
-(Cipher v3. v2 was 15.6 MB/s at 64 KiB, 82× slower than XChaCha20.)
+Cipher v3 with AVX2. The raw block cipher runs at 110 MB/s with AVX2 and 65 MB/s portable. v2 was
+15.6 MB/s at 64 KiB, 82× slower than XChaCha20. Small messages are dominated by the two key schedules
+each message needs.
 
 | | XHC640-Poly1305 | XChaCha20-Poly1305 |
 |---|---|---|
@@ -306,7 +308,7 @@ Measured on this machine (`cargo run --release --example bench`):
 | Random nonces safe | yes | yes |
 | Constant-time in software | yes (bitsliced) | yes (add-rotate-XOR) |
 | Quantum resistance (Grover) | ~128-bit | ~128-bit |
-| Speed | **11–20× slower** (v3) | baseline |
+| Speed | **13–15× slower** (v3 + AVX2) | baseline |
 | Public cryptanalysis | 3 rounds in our own tests (of 16) | 7 rounds of 20 in the best published attacks, after 15+ years |
 | Standards | none | IETF draft, RFC 8439 base, used by WireGuard, TLS, age |
 
@@ -314,7 +316,8 @@ Measured on this machine (`cargo run --release --example bench`):
 1. **Speed.** v3 removed the per-round transposes and shrank the S-box circuit (4× faster). What's
    left is structural: an 8-bit S-box SPN in portable code tops out around 50–200 MB/s, and small
    messages pay for two key schedules. Matching ChaCha would take an add-rotate-XOR design, which is a
-   different cipher. SIMD (AVX2) could still roughly double v3.
+   different cipher. AVX2 is done (1.7× on the block cipher). AVX-512 (32 blocks per pass) is the next
+   step on CPUs that have it.
 2. **Independent cryptanalysis**, published and lasting years.
 3. **Standardization.**
 
@@ -335,8 +338,10 @@ Measured on this machine (`cargo run --release --example bench`):
   The trusted-keys file is local and plain text: anyone who can write to your account can add to it.
 - **Fixed in format v8:** fingerprints used to cover only the signing keys, so the encryption half of a `.pub`
   could be swapped without changing the fingerprint. They now cover the whole key, and a regression test checks it.
-- **Constant-time:** by construction, checked with a dudect-style timing test. That test is not proof;
-  re-check on each platform.
+- **Constant-time:** by construction, checked with a dudect-style timing test on both the portable and AVX2
+  paths (3 runs each, all |t| < 4.5). That test is not proof; re-check on each platform. (An earlier
+  version of the test prepared its two input classes differently and reported a false leak of about 3 ns
+  in 1,800 ns. Inputs are now prepared identically.)
 - **Cryptanalysis:** round 1 found two flaws (weak mixing layer, weak key schedule); both are fixed.
   Cipher v3 (speed redesign) uses a wide-trail MixColumns layer. The best generic attack reaches
   3 of 16 rounds (v3 has AES's 3-round integral property). Every 4-round trail is proven by SAT solver
@@ -379,5 +384,5 @@ X25519 key used to load, and only failed at encryption time. Sources and SHA-256
 - No hardware key storage (DataLock has PKCS#11; TPM is a design target there too).
 - Memory wiping is best effort: copies the compiler or OS makes (swap, registers) aren't covered.
 - No independent security audit yet.
-- HC640's cipher (v3) is 11–20× slower than ChaCha20. Matching it would need a different kind of cipher.
+- HC640's cipher (v3, AVX2) is 13–15× slower than ChaCha20. Matching it would need a different kind of cipher.
 - Cipher v3 can't open files made with v2 (messages, streams, protected keys, pairing records).

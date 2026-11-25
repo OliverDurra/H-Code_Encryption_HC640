@@ -38,12 +38,12 @@ and protections most tools leave out.
 ## Honest limits
 
 - Not yet independently audited.
-- HC640's cipher is about 20× slower than ChaCha20 (it was 80× before the v3 redesign).
+- HC640's cipher is about 14× slower than ChaCha20 with AVX2 (it was 80× before the v3 redesign).
 - Forward secrecy covers a window of about two weeks, not each message. It protects the past, not the future.
 - Like all encryption, it can't protect a device that's already compromised.
 
 ## Roadmap
 
 1. ~~SAT proofs~~ Done: single-trail security proven at 4 rounds (v3).
-2. ~~Speed redesign~~ v3 is 4× faster. Next: a SIMD (AVX2) implementation.
+2. ~~Speed redesign~~ v3 is 4× faster, and AVX2 adds 1.7×. Next: AVX-512.
 3. Independent audit and public cryptanalysis.

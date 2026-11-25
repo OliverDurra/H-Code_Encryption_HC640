@@ -30,23 +30,54 @@ fn main() {
         println!("{:<14} {:>22.1} {:>22.1} {:>14.1}   (XChaCha {:.0}x faster than HC640)", format!("{size} B"), h, x, cs, x / h);
     }
 
-    // dudect-style: fixed all-zero blocks vs random, randomly interleaved
+    // Raw block throughput: 8-block portable path vs the 16-block wide path (portable and AVX2).
+    {
+        let c = Hc640::new(&key);
+        let n = 200_000usize;
+        let mut b8 = [[0u8; 16]; 8];
+        let mut b16 = [[0u8; 16]; 16];
+        let t8 = mbps(n * 16 * 16, || for _ in 0..n * 2 { c.encrypt_blocks(&mut b8); std::hint::black_box(&b8); });
+        let tp = mbps(n * 16 * 16, || for _ in 0..n { c.encrypt_blocks16_portable(&mut b16); std::hint::black_box(&b16); });
+        let tw = mbps(n * 16 * 16, || for _ in 0..n { c.encrypt_blocks16(&mut b16); std::hint::black_box(&b16); });
+        println!("\nHC640 block cipher: 8-block (u128) {t8:.1} MB/s | 16-block portable {tp:.1} MB/s | 16-block {} {tw:.1} MB/s",
+            if std::is_x86_feature_detected!("avx2") { "AVX2" } else { "(no AVX2)" });
+    }
+
+    // dudect-style timing-leak check: all-zero blocks vs random blocks, randomly interleaved,
+    // on both the 8-block path and the 16-block (AVX2) path. Repeated 3 times each.
     let c = Hc640::new(&key);
     let mut rng = 0x1234_5678_9abc_def0u64;
     let mut next = || { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; rng };
-    let (mut z, mut r) = (Vec::new(), Vec::new());
-    for _ in 0..200_000 {
-        let class0 = next() & 1 == 0;
-        let mut blk = [[0u8; 16]; 8];
-        if !class0 { for x in blk.iter_mut().flatten() { *x = next() as u8; } }
-        let t = Instant::now();
-        c.encrypt_blocks(&mut blk);
-        let ns = t.elapsed().as_nanos() as f64;
-        std::hint::black_box(blk);
-        if class0 { z.push(ns) } else { r.push(ns) }
-    }
     let stats = |v: &mut Vec<f64>| { v.sort_by(|x, y| x.partial_cmp(y).unwrap()); v.truncate(v.len() * 9 / 10);
         let m = v.iter().sum::<f64>() / v.len() as f64; (m, v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / v.len() as f64, v.len() as f64) };
-    let (m0, v0, n0) = stats(&mut z); let (m1, v1, n1) = stats(&mut r);
-    println!("\ntiming: zeros {m0:.0} ns, random {m1:.0} ns per 8 blocks, Welch t = {:.2} (|t| < 4.5: no leak detected)", (m0 - m1) / (v0 / n0 + v1 / n1).sqrt());
+    for wide in [false, true] {
+        for _ in 0..3 {
+            // Prepare every input first; both classes are then loaded by the same copy.
+            let inputs: Vec<(bool, [[u8; 16]; 16])> = (0..200_000)
+                .map(|_| {
+                    let class0 = next() & 1 == 0;
+                    let mut b = [[0u8; 16]; 16];
+                    if !class0 { for x in b.iter_mut().flatten() { *x = next() as u8; } }
+                    (class0, b)
+                })
+                .collect();
+            let (mut z, mut r) = (Vec::new(), Vec::new());
+            for (class0, input) in &inputs {
+                let class0 = *class0;
+                let mut blk = std::hint::black_box(*input);
+                let t = Instant::now();
+                if wide {
+                    c.encrypt_blocks16(&mut blk);
+                } else {
+                    c.encrypt_blocks((&mut blk[..8]).try_into().unwrap());
+                }
+                let ns = t.elapsed().as_nanos() as f64;
+                std::hint::black_box(blk);
+                if class0 { z.push(ns) } else { r.push(ns) }
+            }
+            let (m0, v0, n0) = stats(&mut z); let (m1, v1, n1) = stats(&mut r);
+            println!("timing {}: zeros {m0:.0} ns, random {m1:.0} ns, Welch t = {:+.2} (|t| < 4.5: no leak detected)",
+                if wide { "16-block" } else { " 8-block" }, (m0 - m1) / (v0 / n0 + v1 / n1).sqrt());
+        }
+    }
 }

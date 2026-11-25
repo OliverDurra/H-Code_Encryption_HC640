@@ -74,43 +74,111 @@ fn from_planes(p: &Planes, blocks: &mut [[u8; 16]; BATCH]) {
 const TO_TOWER: [u8; 8] = [0b10100001, 0b00000100, 0b11111100, 0b00011000, 0b01110000, 0b11010010, 0b10101100, 0b10100000];
 const FROM_TOWER: [u8; 8] = [0b10000001, 0b10110000, 0b00000010, 0b11000010, 0b11001010, 0b01010100, 0b10001110, 0b11010100];
 
-#[inline(always)]
-fn lin8(p: &Planes, rows: &[u8; 8]) -> Planes {
-    core::array::from_fn(|i| (0..8).filter(|k| (rows[i] >> k) & 1 == 1).fold(0u128, |acc, k| acc ^ p[k]))
+/// A bit-plane of the bitsliced state. `u128` holds 8 blocks (portable); `W4` (4 x u64 = 256 bits)
+/// holds 16 blocks and compiles to AVX2 registers. Every shift in the cipher is masked back into its
+/// block's 16-bit lane, so element-wise 64-bit shifts give the same result as a 128-bit shift.
+pub(crate) trait Lane:
+    Copy + core::ops::BitXor<Output = Self> + core::ops::BitAnd<Output = Self> + core::ops::BitOr<Output = Self>
+{
+    fn zero() -> Self;
+    /// The 16-bit pattern `m` repeated in every block lane.
+    fn splat16(m: u16) -> Self;
+    fn shr(self, k: u32) -> Self;
+    fn shl(self, k: u32) -> Self;
 }
 
-type Nib = [u128; 4];
+impl Lane for u128 {
+    #[inline(always)]
+    fn zero() -> Self {
+        0
+    }
+    #[inline(always)]
+    fn splat16(m: u16) -> Self {
+        rep16(m)
+    }
+    #[inline(always)]
+    fn shr(self, k: u32) -> Self {
+        self >> k
+    }
+    #[inline(always)]
+    fn shl(self, k: u32) -> Self {
+        self << k
+    }
+}
+
+/// 256-bit plane: 16 blocks. Plain array ops that LLVM vectorises to AVX2 inside `#[target_feature]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct W4([u64; 4]);
+
+macro_rules! w4_op {
+    ($tr:ident, $f:ident, $op:tt) => {
+        impl core::ops::$tr for W4 {
+            type Output = W4;
+            #[inline(always)]
+            fn $f(self, o: W4) -> W4 {
+                W4([self.0[0] $op o.0[0], self.0[1] $op o.0[1], self.0[2] $op o.0[2], self.0[3] $op o.0[3]])
+            }
+        }
+    };
+}
+w4_op!(BitXor, bitxor, ^);
+w4_op!(BitAnd, bitand, &);
+w4_op!(BitOr, bitor, |);
+
+impl Lane for W4 {
+    #[inline(always)]
+    fn zero() -> Self {
+        W4([0; 4])
+    }
+    #[inline(always)]
+    fn splat16(m: u16) -> Self {
+        W4([m as u64 * 0x0001_0001_0001_0001; 4])
+    }
+    #[inline(always)]
+    fn shr(self, k: u32) -> Self {
+        W4(self.0.map(|x| x >> k))
+    }
+    #[inline(always)]
+    fn shl(self, k: u32) -> Self {
+        W4(self.0.map(|x| x << k))
+    }
+}
+
+#[inline(always)]
+fn lin8<L: Lane>(p: &[L; 8], rows: &[u8; 8]) -> [L; 8] {
+    core::array::from_fn(|i| (0..8).filter(|k| (rows[i] >> k) & 1 == 1).fold(L::zero(), |acc, k| acc ^ p[k]))
+}
 
 /// Bitsliced GF(2^4) multiply mod x^4 + x + 1 (16 AND).
 #[inline(always)]
-fn m4(a: &Nib, b: &Nib) -> Nib {
-    let mut p = [0u128; 7];
+fn m4<L: Lane>(a: &[L; 4], b: &[L; 4]) -> [L; 4] {
+    let mut p = [L::zero(); 7];
     for i in 0..4 {
         for j in 0..4 {
-            p[i + j] ^= a[i] & b[j];
+            p[i + j] = p[i + j] ^ (a[i] & b[j]);
         }
     }
     for k in (4..7).rev() {
-        p[k - 4] ^= p[k];
-        p[k - 3] ^= p[k];
+        p[k - 4] = p[k - 4] ^ p[k];
+        p[k - 3] = p[k - 3] ^ p[k];
     }
     [p[0], p[1], p[2], p[3]]
 }
 
 /// GF(2^4) squaring (linear): (a0+a2) + a2 x + (a1+a3) x^2 + a3 x^3.
 #[inline(always)]
-fn sq4(a: &Nib) -> Nib {
+fn sq4<L: Lane>(a: &[L; 4]) -> [L; 4] {
     [a[0] ^ a[2], a[2], a[1] ^ a[3], a[3]]
 }
 
 /// Multiply by the tower constant lambda = x^3 (linear).
 #[inline(always)]
-fn mul_lambda(a: &Nib) -> Nib {
+fn mul_lambda<L: Lane>(a: &[L; 4]) -> [L; 4] {
     [a[1], a[1] ^ a[2], a[2] ^ a[3], a[0] ^ a[3]]
 }
 
 #[inline(always)]
-fn x4(a: &Nib, b: &Nib) -> Nib {
+fn x4<L: Lane>(a: &[L; 4], b: &[L; 4]) -> [L; 4] {
     [a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2], a[3] ^ b[3]]
 }
 
@@ -118,10 +186,10 @@ fn x4(a: &Nib, b: &Nib) -> Nib {
 /// GF(2^8) multiplies (256 AND). For a = h y + l:
 ///   d = lambda h^2 + h l + l^2,  a^-1 = (h d^-1) y + (h + l) d^-1,  d^-1 = d^14 = d^2 d^4 d^8.
 #[inline(always)]
-fn bs_inv(x: &Planes) -> Planes {
+fn bs_inv<L: Lane>(x: &[L; 8]) -> [L; 8] {
     let t = lin8(x, &TO_TOWER);
-    let l: Nib = [t[0], t[1], t[2], t[3]];
-    let h: Nib = [t[4], t[5], t[6], t[7]];
+    let l = [t[0], t[1], t[2], t[3]];
+    let h = [t[4], t[5], t[6], t[7]];
     let d = x4(&x4(&mul_lambda(&sq4(&h)), &m4(&h, &l)), &sq4(&l));
     let d2 = sq4(&d);
     let d4 = sq4(&d2);
@@ -132,30 +200,28 @@ fn bs_inv(x: &Planes) -> Planes {
     lin8(&[ol[0], ol[1], ol[2], ol[3], oh[0], oh[1], oh[2], oh[3]], &FROM_TOWER)
 }
 
+#[inline(always)]
+fn const_plane<L: Lane>(j: usize) -> L {
+    L::splat16(if (SBOX_CONST >> j) & 1 == 1 { 0xFFFF } else { 0 })
+}
+
 /// Affine map: out = b ^ rotl(b,1) ^ rotl(b,2) ^ rotl(b,3) ^ rotl(b,4) ^ SBOX_CONST.
-fn bs_affine(b: &Planes) -> Planes {
-    core::array::from_fn(|j| {
-        let c = 0u128.wrapping_sub(((SBOX_CONST >> j) & 1) as u128);
-        b[j] ^ b[(j + 7) % 8] ^ b[(j + 6) % 8] ^ b[(j + 5) % 8] ^ b[(j + 4) % 8] ^ c
-    })
+#[inline(always)]
+fn bs_affine<L: Lane>(b: &[L; 8]) -> [L; 8] {
+    core::array::from_fn(|j| b[j] ^ b[(j + 7) % 8] ^ b[(j + 6) % 8] ^ b[(j + 5) % 8] ^ b[(j + 4) % 8] ^ const_plane(j))
 }
 
 /// Inverse affine: b = rotl(y,1) ^ rotl(y,3) ^ rotl(y,6), where y = s ^ SBOX_CONST.
-fn bs_inv_affine(s: &Planes) -> Planes {
-    let y: Planes = core::array::from_fn(|j| s[j] ^ 0u128.wrapping_sub(((SBOX_CONST >> j) & 1) as u128));
+#[inline(always)]
+fn bs_inv_affine<L: Lane>(s: &[L; 8]) -> [L; 8] {
+    let y: [L; 8] = core::array::from_fn(|j| s[j] ^ const_plane(j));
     core::array::from_fn(|j| y[(j + 7) % 8] ^ y[(j + 5) % 8] ^ y[(j + 2) % 8])
 }
 
-fn sub_bytes_batch(blocks: &mut [[u8; 16]; BATCH]) {
-    let p = bs_affine(&bs_inv(&to_planes(blocks)));
-    from_planes(&p, blocks);
-}
-
 fn sub_bytes(s: &mut [u8; 16]) {
-    let mut b = [[0u8; 16]; BATCH];
-    b[0] = *s;
-    sub_bytes_batch(&mut b);
-    *s = b[0];
+    let mut p = single_to_planes(s);
+    sub_planes(&mut p);
+    *s = single_from_planes(&p);
 }
 
 #[cfg(test)]
@@ -165,7 +231,7 @@ fn inv_sub_bytes(s: &mut [u8; 16]) {
     *s = single_from_planes(&p);
 }
 
-/// Repeat a 16-bit lane pattern across the 8 block lanes of a plane.
+/// Repeat a 16-bit lane pattern across the 8 block lanes of a u128 plane.
 const fn rep16(m: u16) -> u128 {
     let mut x = 0u128;
     let mut i = 0;
@@ -179,21 +245,21 @@ const fn rep16(m: u16) -> u128 {
 /// Rotate the 4 bytes of every column (each 4-bit nibble of a lane) so that position r takes
 /// position (r + k) mod 4.
 #[inline(always)]
-fn col_rot(x: u128, k: u32) -> u128 {
-    let lo = rep16(0x1111) * (0xF >> k) as u128; // nibble positions 0..3-k
-    let hi = rep16(0x1111) * ((0xF << (4 - k)) & 0xF) as u128; // positions 4-k..3
-    ((x >> k) & lo) | ((x << (4 - k)) & hi)
+fn col_rot<L: Lane>(x: L, k: u32) -> L {
+    let lo = L::splat16(0x1111 * (0xF >> k)); // nibble positions 0..3-k
+    let hi = L::splat16(0x1111 * ((0xF << (4 - k)) & 0xF)); // positions 4-k..3
+    (x.shr(k) & lo) | (x.shl(4 - k) & hi)
 }
 
 /// Multiply every byte by 2 in GF(2^8)/0x11B, on planes.
 #[inline(always)]
-fn xtime(a: &Planes) -> Planes {
+fn xtime<L: Lane>(a: &[L; 8]) -> [L; 8] {
     [a[7], a[0] ^ a[7], a[1], a[2] ^ a[7], a[3] ^ a[7], a[4], a[5], a[6]]
 }
 
 /// MixColumns, circ(2,3,1,1): out_r = 2 a_r + 3 a_{r+1} + a_{r+2} + a_{r+3} within each column.
 #[inline(always)]
-fn mix_columns(p: &mut Planes) {
+fn mix_columns<L: Lane>(p: &mut [L; 8]) {
     let b = xtime(p);
     for j in 0..8 {
         let a = p[j];
@@ -202,17 +268,17 @@ fn mix_columns(p: &mut Planes) {
 }
 
 /// The inverse of MixColumns is MixColumns^3, since circ(2,3,1,1) has order 4 (tested).
-fn inv_mix_columns(p: &mut Planes) {
+fn inv_mix_columns<L: Lane>(p: &mut [L; 8]) {
     for _ in 0..3 {
         mix_columns(p);
     }
 }
 
 /// Bit moves within each 16-bit lane that realise output byte i <- input byte 5i mod 16:
-/// (shift, mask of destination positions). Positive shift = right shift of the source.
-const PERM_MOVES: [(i32, u128); 7] = {
+/// (shift, 16-bit mask of destination positions). Positive shift = right shift of the source.
+const PERM_MOVES: [(i32, u16); 7] = {
     let deltas = [0i32, 4, 8, 12, -4, -8, -12];
-    let mut out = [(0i32, 0u128); 7];
+    let mut out = [(0i32, 0u16); 7];
     let mut d = 0;
     while d < 7 {
         let mut m = 0u16;
@@ -223,59 +289,106 @@ const PERM_MOVES: [(i32, u128); 7] = {
             }
             i += 1;
         }
-        out[d] = (deltas[d], rep16(m));
+        out[d] = (deltas[d], m);
         d += 1;
     }
     out
 };
 
 #[inline(always)]
-fn permute_planes(p: &mut Planes) {
+fn permute_planes<L: Lane>(p: &mut [L; 8]) {
     for plane in p.iter_mut() {
         let x = *plane;
-        let mut y = 0u128;
+        let mut y = L::zero();
         for &(d, m) in PERM_MOVES.iter() {
-            y |= if d >= 0 { x >> d } else { x << -d } & m;
+            let moved = if d >= 0 { x.shr(d as u32) } else { x.shl((-d) as u32) };
+            y = y | (moved & L::splat16(m));
         }
         *plane = y;
     }
 }
 
 #[inline(always)]
-fn inv_permute_planes(p: &mut Planes) {
+fn inv_permute_planes<L: Lane>(p: &mut [L; 8]) {
     for plane in p.iter_mut() {
         let x = *plane;
-        let mut y = 0u128;
+        let mut y = L::zero();
         for &(d, m) in PERM_MOVES.iter() {
             // forward moved bits from (dst + d) to dst; undo by moving dst back to dst + d
             let src_mask = if d >= 0 { m << d } else { m >> -d };
-            y |= if d >= 0 { (x & m) << d } else { (x & m) >> -d } & src_mask;
+            let moved = if d >= 0 { (x & L::splat16(m)).shl(d as u32) } else { (x & L::splat16(m)).shr((-d) as u32) };
+            y = y | (moved & L::splat16(src_mask));
         }
         *plane = y;
     }
 }
 
 #[inline(always)]
-fn sub_planes(p: &mut Planes) {
+fn sub_planes<L: Lane>(p: &mut [L; 8]) {
     *p = bs_affine(&bs_inv(p));
 }
 
 #[inline(always)]
-fn inv_sub_planes(p: &mut Planes) {
+fn inv_sub_planes<L: Lane>(p: &mut [L; 8]) {
     *p = bs_inv(&bs_inv_affine(p));
 }
 
 #[inline(always)]
-fn add_key(p: &mut Planes, k: &Planes) {
-    p.iter_mut().zip(k).for_each(|(x, y)| *x ^= y);
+fn add_key<L: Lane>(p: &mut [L; 8], k: &[L; 8]) {
+    for (x, y) in p.iter_mut().zip(k) {
+        *x = *x ^ *y;
+    }
 }
 
 /// Key-less round on planes: SubBytes, BytePermute, MixColumns.
 #[inline(always)]
-fn round_nokey(p: &mut Planes) {
+fn round_nokey<L: Lane>(p: &mut [L; 8]) {
     sub_planes(p);
     permute_planes(p);
     mix_columns(p);
+}
+
+/// All rounds on bitsliced state, for any lane width.
+#[inline(always)]
+fn encrypt_core<L: Lane>(rkp: &[[L; 8]; ROUNDS + 1], p: &mut [L; 8], rounds: usize) {
+    for k in rkp.iter().take(rounds) {
+        add_key(p, k);
+        round_nokey(p);
+    }
+    add_key(p, &rkp[rounds]);
+}
+
+/// The same code compiled with AVX2 enabled: LLVM maps W4 (4 x u64) operations onto 256-bit registers.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn encrypt_core_avx2(rkp: &[[W4; 8]; ROUNDS + 1], p: &mut [W4; 8]) {
+    encrypt_core(rkp, p, ROUNDS)
+}
+
+fn have_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// 16 blocks -> 256-bit planes (two 8-block transposes).
+fn to_planes16(blocks: &[[u8; 16]; 16]) -> [W4; 8] {
+    let a = to_planes(blocks[..8].try_into().unwrap());
+    let b = to_planes(blocks[8..].try_into().unwrap());
+    core::array::from_fn(|j| W4([a[j] as u64, (a[j] >> 64) as u64, b[j] as u64, (b[j] >> 64) as u64]))
+}
+
+fn from_planes16(p: &[W4; 8], blocks: &mut [[u8; 16]; 16]) {
+    let a: Planes = core::array::from_fn(|j| p[j].0[0] as u128 | (p[j].0[1] as u128) << 64);
+    let b: Planes = core::array::from_fn(|j| p[j].0[2] as u128 | (p[j].0[3] as u128) << 64);
+    let (lo, hi) = blocks.split_at_mut(8);
+    from_planes(&a, lo.try_into().unwrap());
+    from_planes(&b, hi.try_into().unwrap());
 }
 
 fn single_to_planes(b: &[u8; 16]) -> Planes {
@@ -294,7 +407,12 @@ pub struct Hc640 {
     rk: [[u8; BLOCK]; ROUNDS + 1],
     /// Round keys pre-bitsliced and replicated into all 8 lanes.
     rkp: [Planes; ROUNDS + 1],
+    /// The same, for 256-bit (16-block) planes.
+    rkp16: [[W4; 8]; ROUNDS + 1],
 }
+
+/// Blocks per call of the wide (AVX2-capable) path.
+pub const WIDE: usize = 16;
 
 impl Hc640 {
     /// Key schedule: a 256-bit Feistel network whose round function F is two key-less
@@ -319,8 +437,9 @@ impl Hc640 {
             a = t;
             *out = a;
         }
-        let rkp = core::array::from_fn(|r| to_planes(&[rk[r]; BATCH]));
-        Hc640 { rk, rkp }
+        let rkp: [Planes; ROUNDS + 1] = core::array::from_fn(|r| to_planes(&[rk[r]; BATCH]));
+        let rkp16 = core::array::from_fn(|r| core::array::from_fn(|j| W4([rkp[r][j] as u64, (rkp[r][j] >> 64) as u64, rkp[r][j] as u64, (rkp[r][j] >> 64) as u64])));
+        Hc640 { rk, rkp, rkp16 }
     }
 
     /// Encrypts 8 independent blocks at once (the fast path; CTR uses this).
@@ -333,12 +452,32 @@ impl Hc640 {
     pub fn encrypt_blocks_reduced(&self, blocks: &mut [[u8; BLOCK]; BATCH], rounds: usize) {
         assert!(rounds <= ROUNDS);
         let mut p = to_planes(blocks);
-        for r in 0..rounds {
-            add_key(&mut p, &self.rkp[r]);
-            round_nokey(&mut p);
-        }
-        add_key(&mut p, &self.rkp[rounds]);
+        encrypt_core(&self.rkp, &mut p, rounds);
         from_planes(&p, blocks);
+    }
+
+    /// Encrypts 16 independent blocks at once: AVX2 when the CPU has it, otherwise the same
+    /// computation on portable 4 x u64 lanes. CTR keystream uses this.
+    pub fn encrypt_blocks16(&self, blocks: &mut [[u8; BLOCK]; WIDE]) {
+        let mut p = to_planes16(blocks);
+        if have_avx2() {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: the CPU supports AVX2 (checked at runtime just above).
+            unsafe {
+                encrypt_core_avx2(&self.rkp16, &mut p)
+            }
+        } else {
+            encrypt_core(&self.rkp16, &mut p, ROUNDS);
+        }
+        from_planes16(&p, blocks);
+    }
+
+    /// The 16-block path forced onto portable lanes, for tests and benchmarks.
+    #[doc(hidden)]
+    pub fn encrypt_blocks16_portable(&self, blocks: &mut [[u8; BLOCK]; WIDE]) {
+        let mut p = to_planes16(blocks);
+        encrypt_core(&self.rkp16, &mut p, ROUNDS);
+        from_planes16(&p, blocks);
     }
 
     /// Round keys, for cryptanalysis only.
@@ -437,6 +576,33 @@ mod tests {
             }
             inv_sub_bytes(&mut s);
             assert_eq!(s, input);
+        }
+    }
+
+    /// The 16-block path (AVX2 if present, and the forced-portable one) must equal two 8-block calls.
+    #[test]
+    fn wide_path_matches_8_block_path() {
+        let c = Hc640::new(&core::array::from_fn(|i| (i * 7 + 1) as u8));
+        let mut seed = 0x0bad_5eed_1234_5678u64;
+        for _ in 0..50 {
+            let blocks: [[u8; 16]; WIDE] = core::array::from_fn(|_| {
+                core::array::from_fn(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed as u8
+                })
+            });
+            let mut expect = blocks;
+            let (lo, hi) = expect.split_at_mut(8);
+            c.encrypt_blocks(lo.try_into().unwrap());
+            c.encrypt_blocks(hi.try_into().unwrap());
+            let mut wide = blocks;
+            c.encrypt_blocks16(&mut wide);
+            assert_eq!(wide, expect, "wide (avx2 = {}) path differs", have_avx2());
+            let mut port = blocks;
+            c.encrypt_blocks16_portable(&mut port);
+            assert_eq!(port, expect, "portable wide path differs");
         }
     }
 
