@@ -1,0 +1,313 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\hypersetup{colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black}
+\newcommand{\HC}{\textsf{HC640}}
+\newcommand{\vthree}{\textsf{HC640\,v3}}
+\newcommand{\vfour}{\textsf{HC640\,v4}}
+\newcommand{\xor}{\oplus}
+\newcommand{\todo}[1]{\textcolor{red}{[#1]}}
+
+\title{\HC: A Hybrid Post-Quantum Encryption Tool with Cascaded\\Home-Grown Ciphers, Human Key Verification,\\and a Call for Cryptanalysis}
+\author{\todo{Author name}\\\todo{Affiliation}\\\todo{Contact}}
+\date{Draft, November 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We present \HC, an open-source encryption tool for messages and files that combines NIST post-quantum
+primitives with two new symmetric ciphers. Every security-critical layer is hybrid. Key exchange uses
+ML-KEM-1024 together with X25519; signatures use ML-DSA-65 together with Ed25519; and message encryption
+uses a cascade of XChaCha20-Poly1305 with one of our ciphers under independent keys, so that the
+plaintext stays confidential and authentic if either cipher is secure.
+
+Our two ciphers are \vfour, a 20-round ARX stream cipher that uses the BLAKE2b permutation in
+ChaCha's keystream construction with a native 192-bit nonce, and \vthree, a 16-round
+wide-trail SPN with a bitsliced, table-free implementation. We prove, with a SAT solver over a bit-exact
+model, that every 4-round differential or linear trail of \vthree{} has at least 25 active S-boxes,
+and we compare \vfour{} against ChaCha under identical differential bias tests. Around the ciphers,
+\HC{} provides spoken-word key fingerprints, a challenge--countersign protocol for key verification,
+a live challenge--response protocol with an indistinguishable duress answer, and forward secrecy through
+signed short-lived epoch keys.
+
+We make modest claims. \vthree{} is structurally close to Rijndael and \vfour's core is BLAKE2b's.
+We publish explicit security claims, reduced-round challenges, machine-readable test vectors and an
+independent reference implementation written from the specification, and we invite cryptanalysis.
+\end{abstract}
+
+\section{Introduction}
+
+Deploying post-quantum cryptography today means hedging: the new lattice schemes are standardised
+\cite{fips203,fips204} but young, and classical schemes fall to large quantum computers. The usual
+answer, which we follow throughout, is \emph{hybrid} constructions that stay secure if either
+component does \cite{xwing}.
+
+\HC{} began as an attempt to design a new cipher. Our own cryptanalysis broke the first designs (we report
+those failures in \S\ref{sec:history}), and the design that survived is built far more conservatively.
+This paper documents the result: a complete tool, its two ciphers, the analysis we could do ourselves, and,
+above all, the claims we would like others to try to falsify.
+
+\paragraph{Contributions.}
+\begin{itemize}
+\item A hybrid design that bounds the damage a broken home-grown cipher can do. In the default
+  \emph{cascade} the data stays safe while XChaCha20-Poly1305 does (\S\ref{sec:cascade}).
+\item \vfour, an ARX stream cipher whose core we prove identical to BLAKE2b's, analysed side by side with
+  ChaCha (\S\ref{sec:v4}).
+\item \vthree, a wide-trail SPN, with machine-checked exact minima of 5, 9 and 25 active S-boxes over 2, 3
+  and 4 rounds, an exhaustive branch-number proof, and a fully bitsliced constant-time implementation
+  (\S\ref{sec:v3}).
+\item Human-facing protocols: spoken fingerprints from a 640-word list, challenge--countersign key
+  verification, and live pairing with a duress answer (\S\ref{sec:human}).
+\item A review package: explicit claims, reduced-round challenges, test vectors, an independent Python
+  implementation from the specification, fuzzing and Wycheproof testing (\S\ref{sec:assurance}).
+\end{itemize}
+
+\paragraph{What we do not claim.}
+We do not claim either cipher is a new design paradigm. We do not claim our analysis is complete, and
+nobody outside the project has reviewed \HC{} yet.
+
+\section{Design overview}
+
+A message passes through four stages:
+\begin{enumerate}
+\item \textbf{sign} with ML-DSA-65 and Ed25519 (both must verify);
+\item \textbf{agree a key} with ML-KEM-1024 and X25519;
+\item \textbf{encrypt} with the default suite, XChaCha20-Poly1305 inside HC640v4-Poly1305;
+\item \textbf{encode} as 640-symbol glyph text, ASCII or a binary stream.
+\end{enumerate}
+The glyph encoding (Unicode Egyptian Hieroglyphs U+13000--U+1327F; 8 bytes become 7 symbols) is a
+public, reversible encoding and gives no security. We mention it only because the same 640 symbols carry
+the spoken words of \S\ref{sec:human}.
+
+\subsection{Hybrid key exchange}
+For a recipient with X25519 key $X$ and ML-KEM-1024 key $\mathit{ek}$, the sender computes
+$e \leftarrow \$$, $E = eG$, $\mathit{ss}_x = eX$ (rejecting an all-zero output),
+$(\mathit{ct},\mathit{ss}_m) = \mathrm{Encaps}(\mathit{ek})$, and
+\[ \mathit{master} = \mathrm{HMAC\text{-}SHA256}(\texttt{"HC640 v3 hybrid"},\ \mathit{ss}_m \,\|\, \mathit{ss}_x \,\|\, E \,\|\, X). \]
+This follows the X-Wing combiner \cite{xwing}, which omits the ML-KEM ciphertext from the hash because
+ML-KEM is IND-CCA.
+
+\subsection{Cipher cascade}\label{sec:cascade}
+From $\mathit{master}$ we derive independent keys $k_x, k_4$ with HMAC-SHA256 and labels. The default
+suite computes
+\[ M = \mathrm{XChaCha20\text{-}Poly1305}_{k_x}(N, A, P), \qquad C = \mathrm{HC640v4\text{-}Poly1305}_{k_4}(N, A, M), \]
+with the full header as associated data~$A$.
+With independent keys, confidentiality holds if either layer is IND-CPA, and a forgery must pass both
+tags. We test this property directly: handing the adversary either layer's key still doesn't let it forge
+past the other layer. The suite byte is authenticated, so downgrades are rejected.
+
+\subsection{Signatures, recipients, streams}
+Signatures cover the envelope header (which includes the KEM ciphertext), the signer fingerprint and the
+plaintext. A recipient therefore can't re-encrypt a signed message to a third party. Multi-recipient
+messages (up to 64) wrap a random file key once per recipient. Each stanza is bound to a random file
+identifier, the recipient count and its index. Without signatures, any recipient can forge a message the
+others accept. We state this explicitly, and a test demonstrates both the forgery and its prevention.
+Streams use 64\,KiB chunks with an index-and-final-flag nonce and associated data in the style of STREAM
+\cite{stream}.
+
+\subsection{Forward secrecy}
+Recipients publish short-lived \emph{epoch keys} (ML-KEM-1024 + X25519, default 7 days) signed by
+their identity key, in the manner of Signal's signed prekeys \cite{x3dh}. Epoch secrets are deleted after
+a grace period. Messages to a deleted epoch are then unreadable even with the identity key, which we test
+directly. This gives forward secrecy at epoch granularity, not per message, and no post-compromise security.
+
+\section{\vfour: an ARX stream cipher}\label{sec:v4}
+
+\paragraph{Construction.}
+The state is sixteen 64-bit words arranged as a $4\times 4$ matrix:
+\begin{center}
+\begin{tabular}{llll}
+$C_0$ & $C_1$ & $C_2$ & $C_3$ \\ $k_0$ & $k_1$ & $k_2$ & $k_3$ \\ $n_0$ & $n_1$ & $n_2$ & $\mathit{ctr}$ \\ $D_0$ & $D_1$ & $D_2$ & $D_3$
+\end{tabular}
+\end{center}
+The $C_i$ encode the ASCII string \texttt{"HC640 v4 ARX 1024-bit keystream"}, and the $D_i$ are the
+fractional parts of $\sqrt{23},\sqrt{29},\sqrt{31},\sqrt{37}$ (the primes after BLAKE2b's $\sqrt{2..19}$).
+The round function is BLAKE2b's $G$ \cite{blake2} without message words:
+\begin{align*}
+a &\mathrel{+}= b;\ d = (d \xor a) \ggg 32; & c &\mathrel{+}= d;\ b = (b \xor c) \ggg 24;\\
+a &\mathrel{+}= b;\ d = (d \xor a) \ggg 16; & c &\mathrel{+}= d;\ b = (b \xor c) \ggg 63,
+\end{align*}
+applied to columns and diagonals in alternate rounds, as in ChaCha \cite{chacha}. After 20 rounds the
+input is added back (feed-forward), giving 128 bytes of keystream per block. HC640v4-Poly1305 follows
+RFC~8439 \cite{rfc8439}: block~0 supplies the one-time Poly1305 key and blocks $1,2,\dots$ encrypt.
+
+\paragraph{Identity with BLAKE2b.}
+With an all-zero message block, BLAKE2b-512's compression is exactly 24 of our rounds. Our test suite
+computes BLAKE2b-512$(\varepsilon)$ with \vfour's permutation and checks it against an independent BLAKE2b
+implementation. So \vfour's core is BLAKE2b's, not merely similar to it.
+
+\paragraph{Related designs.}
+Keyed BLAKE2b in counter mode, BLAKE2X \cite{blake2x} and NORX \cite{norx} already use this permutation or
+close relatives. \vfour{} differs in two ways: it uses ChaCha's feed-forward keystream construction with a
+native 192-bit nonce, and it runs 20 permutation rounds per 128-byte block, against 24 rounds plus message
+scheduling for keyed BLAKE2b. We consider \vfour{} an engineering point in this design space, not a new primitive.
+
+\paragraph{Analysis.}
+Table~\ref{tab:bias} reports a single-bit differential bias test: flip one nonce bit and measure the
+bias of each output bit over $2^{20}$ random keys and nonces. This is the first step of the published
+ChaCha attacks \cite{aumasson-chacha}. We run the identical test on a reference ChaCha, which we validated
+against an independent implementation. Every nonce bit reaches all 1024 output bits after 2 rounds, and
+keystream statistics on 64\,MiB of output pass.
+
+\begin{table}[h]\centering
+\begin{tabular}{rrr}\toprule
+Rounds & \vfour{} max $|z|$ & ChaCha max $|z|$ \\\midrule
+1--2 & 1024 & 1024 \\ 3 & 774 & 197 \\ 4 & 3.9 & 3.7 \\ 5 & 4.0 & 3.9 \\\bottomrule
+\end{tabular}
+\caption{Differential bias distinguisher. $|z|>6$ is significant over the $\approx 8\,000$ tests per round.}\label{tab:bias}
+\end{table}
+
+Both ciphers are distinguished at 3 rounds and not at 4. \vfour's 3-round bias is stronger, which suggests
+slightly slower diffusion per round, consistent with its wider words. The best published attacks on ChaCha
+reach 7 rounds \cite{aumasson-chacha}, about 4 more than this test. If the same gap holds for \vfour,
+real attacks would reach roughly 7--8 of its 20 rounds. We raised \vfour{} from 16 to 20 rounds on this basis.
+
+\paragraph{Performance.}
+\vfour{} has a hand-written AVX2 path: rotations by 32, 24 and 16 become shuffles, and output uses an
+in-register $4\times4$ transpose. It's tested for equality with the generic code. On a 2.1\,GHz Intel Xeon
+VM, HC640v4-Poly1305 ran at 0.93--1.32$\times$ the speed of the \texttt{chacha20poly1305} Rust crate's
+XChaCha20-Poly1305 across message sizes, with run-to-run variance of about $\pm 20\%$.
+
+\section{\vthree: a wide-trail SPN}\label{sec:v3}
+
+\paragraph{Construction.}
+\vthree{} has a 128-bit block, a 256-bit key and 16 rounds of
+$x \mapsto M(P(S(x \xor \mathit{rk}_r)))$, followed by a final key addition.
+\begin{itemize}
+\item $S$ is inversion in $\mathrm{GF}(2^8)/\texttt{0x11B}$ followed by the AES affine map with constant
+  \texttt{0xC5}. That's AES's S-box XORed with a constant: differential uniformity 4, nonlinearity 112,
+  degree 7.
+\item $P$ is the byte permutation $i \mapsto 5i \bmod 16$.
+\item $M$ applies the MDS matrix $\mathrm{circ}(2,3,1,1)$ to each 4-byte column.
+\item The key schedule is a 256-bit Feistel network whose round function is two key-less cipher rounds
+  plus a constant.
+\end{itemize}
+$P$ sends the four bytes of each column to four different columns in both directions, which is the
+condition for the four-round wide-trail bound \cite{rijndael}. \vthree{} is thus structurally a
+Rijndael-family cipher.
+
+\paragraph{Implementation.}
+The entire cipher runs on a bitsliced state, with 8, 16 or 32 blocks per pass depending on SIMD width.
+The S-box is computed in the tower field $\mathrm{GF}((2^4)^2)$ with five $\mathrm{GF}(16)$ multiplications;
+we derived the basis change and checked it exhaustively over all inputs. There are no table lookups.
+A dudect-style test \cite{dudect} finds no timing difference on any SIMD path.
+
+\paragraph{Proven trail bounds.}
+We encode a bit-exact model of the linear layer (native XOR constraints) with a \emph{relaxed} S-box in
+CryptoMiniSat \cite{cryptominisat}: zero input gives zero output, and any non-zero output is allowed for a
+non-zero input. A cardinality constraint asks whether a trail with at most $K$ active S-boxes exists.
+Every real trail is a trail of the model, so UNSAT is a valid lower bound, in the style of
+\cite{sun-sat}. We obtain exact minima of \textbf{5, 9 and 25} active S-boxes for 2, 3 and 4 rounds, for
+both differential and linear trails (UNSAT one below, and a witness at the value). These match the
+wide-trail theory. The branch number 5 is also proven by exhaustive search over all inputs with at most 3
+active bytes, in both directions. Consequently every 4-round single trail has differential probability at
+most $2^{-150}$ and linear correlation at most $2^{-75}$.
+
+\paragraph{Generic cryptanalysis.}
+Our generic suite (differential and linear distinguishers, integral zero-sums, related-key, diffusion and
+keystream statistics) distinguishes at most 3 of 16 rounds. The 3-round distinguisher is AES's integral
+property, which on AES extends to 6--7 rounds with key guessing \cite{square}. We consider this the most
+likely attack direction on \vthree.
+
+\paragraph{Speed.}
+About 100\,MB/s for the block cipher with AVX2, roughly an order of magnitude slower than ChaCha20. That's
+why \vfour{} became the default.
+
+\section{Design history: what our analysis broke}\label{sec:history}
+An earlier design, v2, used a mixing layer of 32-bit word rotations chosen by intuition. Our first
+cryptanalysis round found that two rotation amounts summed to 32, giving a byte branch number of \textbf{2}:
+a one-byte difference passed through unchanged. The key schedule also capped round-key avalanche at 39\%.
+We fixed both, then raised the branch number to 8 by search and proved it. Profiling later showed that half
+of v2's time went to layout conversion, which motivated the move to bitsliced MixColumns in \vthree. We
+include this history because it illustrates why home-grown designs need outside eyes, and because it shows
+our tools find real flaws.
+
+\section{Human-facing protocols}\label{sec:human}
+
+\paragraph{Spoken fingerprints.}
+A key fingerprint is
+\[ \mathrm{SHA256}(\texttt{"HC640 fingerprint v2"} \,\|\, \text{whole public key}), \]
+which covers the encryption keys as well as the signing keys. An earlier version covered only the signing
+keys, allowing an encryption-key swap; we found and fixed that. The first 16 bytes become 8 base-640
+digits, each mapped to a word (74.6 bits). The 640 words are a filtered subset of the Monero English word
+list. Tests enforce unique 4-letter prefixes, distinct Soundex codes and pairwise edit distance at least 2.
+
+\paragraph{Challenge--countersign.}
+The verifier speaks fingerprint words 1--4 from their copy, and the owner answers with words 5--8 from
+theirs. The verifier types what they hear, and the tool never displays the expected answer. Deriving each
+phrase from a single key's fingerprint matters. A phrase derived from both parties' keys would let a
+man-in-the-middle search for two of its own keys whose phrases collide, which costs about $2^{28}$ work,
+instead of a second preimage at about $2^{74}$.
+
+\paragraph{Live pairing with duress.}
+Two keys share a random pairing secret, delivered in a signed hybrid-encrypted invitation, with an expiry.
+For a fresh random 4-word challenge~$c$, the responder's answer is
+$\mathrm{words}(H(H(s,\ell_1),\ \mathit{id},\ \mathit{fp}_{\mathrm{resp}},\ c))$. Binding to the
+responder's fingerprint prevents reflection. A second, \emph{duress} passphrase unlocks a separate record
+slot that yields a different but well-formed answer. The challenger's tool recognises it and silently flags
+the responder's key as compromised. The responder's tool always runs both Argon2id derivations, so the
+normal and duress paths take the same time; we measured 309 and 313\,ms, within noise. Answers carry 37
+bits, which is ample for one live attempt.
+
+\section{Assurance}\label{sec:assurance}
+\begin{itemize}
+\item \textbf{Standard primitives.} 2\,044 Wycheproof vectors \cite{wycheproof} (X25519, XChaCha20-Poly1305,
+  ML-KEM-1024, Ed25519, ML-DSA-65, HMAC-SHA256) plus RFC/FIPS vectors. Testing \HC's own policy on hostile
+  inputs found that low-order X25519 public keys were accepted at parse time; this is fixed.
+\item \textbf{\HC's own vectors and an independent implementation.} 47 machine-readable vectors, matched by a
+  Python implementation written from the specification alone, which includes its own ChaCha20 and Poly1305.
+\item \textbf{Fuzzing.} 11 libFuzzer targets with round-trip and tamper-rejection properties. The first minute
+  found a crash on non-ASCII input and a glyph-decoder malleability bug, both fixed.
+\item \textbf{Dependencies.} \texttt{cargo audit} reports no known advisories.
+\end{itemize}
+
+\section{Security claims and call for cryptanalysis}
+We state the claims we would like falsified:
+\begin{itemize}
+\item[\textbf{C1}] \vfour{} is a PRF on (key, nonce, counter) with no distinguisher meaningfully better than
+  generic; a practical distinguisher on 8 or more rounds would be significant.
+\item[\textbf{C2}] HC640v4-Poly1305 and XHC640-Poly1305 are IND-CCA2/INT-CTXT, given C1 and C3 respectively.
+\item[\textbf{C3}] \vthree{} is a strong PRP; we expect integral attacks to stop at 6--7 rounds. Beating 8
+  rounds, or finding a 4-round trail with fewer than 25 active S-boxes (which would contradict our proof),
+  would be significant.
+\item[\textbf{C4--C11}] Cascade, hybrid KEM, signature binding, multi-recipient, stream, forward-secrecy and
+  pairing properties, as stated in the repository's \texttt{docs/REVIEW.md}.
+\end{itemize}
+Reduced-round variants are exposed in the API for experiments. Specifications, byte-level formats, vectors,
+proofs and every analysis program are in the repository \todo{URL}.
+
+\section{Limitations}
+\HC{} has not been audited. Its ciphers are new: \vfour's core is well studied, but its construction and
+constants are not, and \vthree{} has seen only our analysis. Single-trail bounds don't cover clustering
+(differentials and linear hulls). Our ARX analysis is a bias test, not a search over trails. Forward secrecy
+is per epoch, and nothing protects against a compromised endpoint. Metadata (sizes, recipient count, epoch
+identifiers) is visible.
+
+\section*{Acknowledgements}
+\todo{Disclosure of AI assistance: much of the implementation and analysis tooling was developed with an
+AI coding assistant. State this as your venue and conscience require, and list any human reviewers here.}
+
+\begin{thebibliography}{99}\small
+\bibitem{fips203} NIST. \emph{FIPS 203: Module-Lattice-Based Key-Encapsulation Mechanism Standard}. 2024.
+\bibitem{fips204} NIST. \emph{FIPS 204: Module-Lattice-Based Digital Signature Standard}. 2024.
+\bibitem{xwing} M.~Barbosa, D.~Connolly, J.~Duarte, A.~Kaiser, P.~Schwabe, K.~Varner, B.~Westerbaan. \emph{X-Wing: The Hybrid KEM You've Been Looking For}. IACR CiC 1(1), 2024.
+\bibitem{chacha} D.~J.~Bernstein. \emph{ChaCha, a variant of Salsa20}. SASC 2008.
+\bibitem{rfc8439} Y.~Nir, A.~Langley. \emph{ChaCha20 and Poly1305 for IETF Protocols}. RFC 8439, 2018.
+\bibitem{blake2} J.-P.~Aumasson, S.~Neves, Z.~Wilcox-O'Hearn, C.~Winnerlein. \emph{BLAKE2: simpler, smaller, fast as MD5}. ACNS 2013.
+\bibitem{blake2x} J.-P.~Aumasson, S.~Neves, Z.~Wilcox-O'Hearn, C.~Winnerlein. \emph{BLAKE2X}. 2016.
+\bibitem{norx} J.-P.~Aumasson, P.~Jovanovic, S.~Neves. \emph{NORX: Parallel and Scalable AEAD}. ESORICS 2014.
+\bibitem{aumasson-chacha} J.-P.~Aumasson, S.~Fischer, S.~Khazaei, W.~Meier, C.~Rechberger. \emph{New Features of Latin Dances: Analysis of Salsa, ChaCha, and Rumba}. FSE 2008.
+\bibitem{rijndael} J.~Daemen, V.~Rijmen. \emph{The Design of Rijndael}. Springer, 2002.
+\bibitem{square} J.~Daemen, L.~Knudsen, V.~Rijmen. \emph{The Block Cipher Square}. FSE 1997.
+\bibitem{sun-sat} L.~Sun, W.~Wang, M.~Wang. \emph{Accelerating the Search of Differential and Linear Characteristics with the SAT Method}. ToSC 2021(1).
+\bibitem{cryptominisat} M.~Soos, K.~Nohl, C.~Castelluccia. \emph{Extending SAT Solvers to Cryptographic Problems}. SAT 2009.
+\bibitem{stream} V.~T.~Hoang, R.~Reyhanitabar, P.~Rogaway, D.~Viz\'ar. \emph{Online Authenticated-Encryption and its Nonce-Reuse Misuse-Resistance}. CRYPTO 2015.
+\bibitem{x3dh} M.~Marlinspike, T.~Perrin. \emph{The X3DH Key Agreement Protocol}. Signal, 2016.
+\bibitem{dudect} O.~Reparaz, J.~Balasch, I.~Verbauwhede. \emph{Dude, is my code constant time?} DATE 2017.
+\bibitem{wycheproof} Project Wycheproof. \url{https://github.com/C2SP/wycheproof}.
+\end{thebibliography}
+\end{document}
