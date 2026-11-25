@@ -1,0 +1,26 @@
+{
+  "algorithm": "HC640 v3 block cipher (16 rounds, 128-bit block, 256-bit key)",
+  "spec": "docs/SPEC.md, src/cipher.rs",
+  "tests": [
+    {
+      "ct": "de5b6572e5bcfa2baada67ec8a908e3a",
+      "key": "0000000000000000000000000000000000000000000000000000000000000000",
+      "pt": "00000000000000000000000000000000"
+    },
+    {
+      "ct": "672442879bc1fa8b5e162b77a151d97f",
+      "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "pt": "00112233445566778899aabbccddeeff"
+    },
+    {
+      "ct": "e3f39156acc28b0fef969dd39344730d",
+      "key": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "pt": "ffffffffffffffffffffffffffffffff"
+    },
+    {
+      "ct": "38e0620b23918d46dc70bbf66c155809",
+      "key": "0726456483a2c1e0ff1e3d5c7b9ab9d8f71635547392b1d0ef0e2d4c6b8aa9c8",
+      "pt": "6382a1c0dffe1d3c5b7a99b8d7f61534"
+    }
+  ]
+}

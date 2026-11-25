@@ -1,0 +1,167 @@
+# HC640 formats — byte-level reference
+
+All integers are big-endian unless marked LE. `||` is concatenation. `HMAC(k, m)` is HMAC-SHA256.
+Lengths are in bytes. `reference/python/hc640_ref.py` implements the encryption layers from this
+document and the two specs ([SPEC.md](SPEC.md) for v3, [SPEC-v4.md](SPEC-v4.md) for v4), and checks
+them against `tests/vectors/hc640/*.json`.
+
+## 1. Primitives
+
+| Name | Definition |
+|---|---|
+| HC640 v3 | 16-round SPN block cipher (128-bit block, 256-bit key): `src/cipher.rs`, [CRYPTANALYSIS.md](CRYPTANALYSIS.md) round 5 |
+| XHC640-Poly1305 | v3 in the XChaCha20-Poly1305 construction: [SPEC.md](SPEC.md) |
+| HC640 v4 / HC640v4-Poly1305 | 20-round ARX stream cipher and AEAD: [SPEC-v4.md](SPEC-v4.md) |
+| XChaCha20-Poly1305 | draft-irtf-cfrg-xchacha, 24-byte nonce |
+| ML-KEM-1024, ML-DSA-65 | FIPS 203, FIPS 204 |
+| X25519, Ed25519 | RFC 7748, RFC 8032 (`verify_strict`) |
+| Argon2id | RFC 9106, version 0x13, 32-byte output |
+
+## 2. Cipher suites (the AEAD layer inside messages and streams)
+
+Input: a 32-byte `master` key, a 24-byte `nonce`, associated data `A`, and plaintext `P`.
+
+```
+k_h = HMAC(master, "HC640 v7 xhc640-poly1305")
+k_x = HMAC(master, "HC640 v7 xchacha20-poly1305")
+k_4 = HMAC(master, "HC640 v7 hc640v4-poly1305")
+
+suite 1 (hc640):       out = XHC640-Poly1305(k_h, nonce, A, P)                          = C || T
+suite 2 (cascade):     M = XChaCha20-Poly1305(k_x, nonce, A, P)                         = C1 || T1
+                       out = XHC640-Poly1305(k_h, nonce, A, M)                          = C2 || T2
+suite 3 (hc640v4):     out = HC640v4-Poly1305(k_4, nonce, A, P)
+suite 4 (cascade-v4):  M = XChaCha20-Poly1305(k_x, nonce, A, P)
+                       out = HC640v4-Poly1305(k_4, nonce, A, M)                          (default)
+```
+
+Opening checks the outer tag, then the inner tag, each before that layer decrypts.
+
+## 3. Message (format version 9)
+
+```
+header = version (1) = 0x09 || kdf (1) || kdf params || nonce (24) || suite (1)
+body   = suite_seal(master, nonce, A = header, payload)
+message = header || body
+```
+
+### 3.1 Key setup (`kdf` byte)
+
+| kdf | Params | master key |
+|---|---|---|
+| 0 raw key | none | the 32-byte key |
+| 1 password | m_cost KiB (u32) \|\| t_cost (u32) \|\| lanes (1) \|\| salt (16) | Argon2id(password, salt, m, t, lanes). Readers refuse m > 1 GiB, t > 16, lanes > 16. |
+| 2 public key | eph_x25519 (32) \|\| mlkem_ct (1568) | hybrid secret (§3.2) |
+| 3 multi-recipient | count (1..64) \|\| file_id (16) \|\| count × stanza (1664) | random file key (§3.3) |
+| 4 epoch key | epoch_id (16) \|\| eph_x25519 (32) \|\| mlkem_ct (1568) | hybrid secret to the epoch key (§7) |
+
+### 3.2 Hybrid KEM (ML-KEM-1024 + X25519)
+
+```
+recipient public: x_pub (32), ek (1568)
+sender: e random; eph = X25519(e, 9); ss_x = X25519(e, x_pub), reject if all zero
+        (ct, ss_m) = ML-KEM-1024.Encaps(ek)
+secret = HMAC("HC640 v3 hybrid", ss_m || ss_x || eph || x_pub)
+```
+
+### 3.3 Multi-recipient stanza i (0-based)
+
+```
+stanza_i   = eph_i (32) || mlkem_ct_i (1568) || wrapped (64)
+wrap_key_i = HMAC(secret_i, "HC640 multi wrap v1" || file_id || count || i)    (count, i: 1 byte each)
+wrapped    = suite_seal(suite 2, wrap_key_i, nonce = 0^24, A = "HC640 stanza v1" || file_id || count || i, file_key)
+```
+
+Readers try every stanza with every key they hold. Stanzas carry no recipient identifier.
+
+### 3.4 Payload
+
+```
+unsigned: 0x00 || message
+signed:   0x01 || fp (32) || ed25519_sig (64) || mldsa65_sig (3309) || message
+signed_data   = header || fp || message
+ed25519_sig   = Ed25519.Sign("HC640 v4 signature" || signed_data)
+mldsa65_sig   = ML-DSA-65.Sign(signed_data, context = "HC640 v4 signature")   (deterministic)
+```
+
+Both signatures must verify. `fp` is the signer's fingerprint (§6). Because `header` includes the KEM
+ciphertext, re-encrypting a signed payload to someone else breaks the signature.
+
+### 3.5 Text forms
+
+- **Glyph text:** `"HC640:"` followed by glyphs. A 1-byte pad count `p` (0..7) is prepended and `p`
+  zero bytes are appended so the length is a multiple of 8. Each 8 bytes, read as a big-endian u64,
+  becomes 7 base-640 digits (most significant first). Digit d is the character U+13000 + d.
+  Readers reject digits ≥ 640, groups ≥ 2^64, non-zero padding, and p ≥ 8.
+- **ASCII:** `"HC640A:"` followed by Base64url (no padding) of the message bytes, in 76-column lines.
+  Readers ignore whitespace.
+
+## 4. Stream (binary, version 2)
+
+```
+header = "HC640STR" || 0x02 || kdf || kdf params || nonce_prefix (16) || suite (1) || chunk_log2 (1) || signed (1)
+H      = SHA-256(header);  k = HMAC(master, "HC640 stream v1")
+chunk i = suite_seal(suite, k, nonce = nonce_prefix || u64(i), A = H || u64(i) || flag, data_i)
+  flag = 0 (more), 1 (last data chunk); data chunks are exactly 2^chunk_log2 bytes except the last (0..=)
+trailer (if signed) = suite_seal(suite, k, nonce_prefix || u64(n), H || u64(n) || 0x02, signature block)
+  signature block = fp || ed25519 || mldsa65 over  header || fp || SHA-256(entire plaintext)
+```
+
+`chunk_log2` is 10..24 (default 16). The last data chunk is the one that ends at EOF, or right before
+the trailer.
+
+## 5. Keys
+
+```
+public key file  = "HC640-PUBLIC-3:" hex( x25519_pub (32) || mlkem_ek (1568) || ed25519_pub (32) || mldsa65_pub (1952) )
+secret (plain)   = "HC640-SECRET-3:" hex( x25519 (32) || mlkem_seed d||z (64) || ed25519_seed (32) || mldsa65_seed (32) )
+secret (protected) = "HC640-SECRET-5:" base64url( m (u32) || t (u32) || lanes (1) || salt (16) || nonce (24) || suite=2 (1)
+                     || suite_seal(2, Argon2id(passphrase, salt, m, t, lanes), nonce, A = prefix || preceding bytes, secret (160)) )
+                     Readers refuse m < 19 MiB or t < 2.
+storage_key(label) = HMAC(secret bytes (160), label)       (labels: "HC640 pair store v1", "HC640 epoch store v1")
+```
+
+Readers reject low-order X25519 points and ML-KEM keys that fail the FIPS 203 modulus check.
+
+## 6. Fingerprints and spoken words
+
+```
+fp = SHA-256("HC640 fingerprint v2" || x25519_pub || mlkem_ek || ed25519_pub || mldsa65_pub)
+glyphs: v = u128 big-endian from fp[0..16]; for i in 0..n: d_i = v mod 640, v = v div 640
+words:  d_i -> line d_i of data/hc640_words.txt (SHA-256 ac8f4da6...f96a)
+display 8 glyphs (74.6 bits); --long 12 (111.9 bits)
+challenge = words 1-4, countersign = words 5-8
+```
+
+## 7. Epoch keys (forward secrecy)
+
+```
+bundle = "HC640-EPOCH-1:" base64url( epoch_id (16) || not_before (u64) || not_after (u64)
+         || x25519_pub (32) || mlkem_ek (1568) || identity public key raw (3584) || signature block )
+signature block over "HC640 epoch v1" || everything before it
+stored secret = "HC640-EPOCH-SECRET-2:" base64url( epoch_id || not_after || nonce (24)
+                || suite_seal(2, storage_key("HC640 epoch store v1"), nonce, A = prefix || epoch_id || not_after, x25519 || mlkem_seed) )
+```
+
+Senders verify the signature, require `not_before − 600 s ≤ now < not_after`, and apply the identity's
+trust state. Owners delete stored secrets once `not_after + keep_days` has passed.
+
+## 8. Pairing (live challenge-response)
+
+```
+h(k, parts...) = HMAC(k, for each part: u32(len) || part)
+invite (sent once, inside a signed kdf-2 message) = "HC640-PAIR-1" || pair_id (16) || secret (32)
+                                                    || created (u64) || expires (u64) || initiator_fp || responder_fp
+challenge c = 4 random glyph indices; bytes(c) = u16 each, big-endian
+answer      = glyphs_of(h(h(secret, "HC640 live answer key v1"), pair_id, responder_fp, bytes(c)), 4)
+duress key  = h(secret, "HC640 duress key v1", responder_fp)
+duress ans  = glyphs_of(h(duress_key, "HC640 live duress v1", pair_id, bytes(c)), 4)
+record file: "N:" base64url(nonce || suite_seal(2, storage_key("HC640 pair store v1"), nonce,
+                A = "HC640 pair record v2" || name || 0x00 || "N", pair_id || secret || created || expires || me || peer))
+             "D:" base64url(m || t || lanes || salt || nonce || suite_seal(2, Argon2id(duress passphrase, ...), nonce,
+                A = "HC640 pair record v2" || name || 0x00 || "D" || params, pair_id || duress_key || expires || me))
+```
+
+## 9. Trust file
+
+Plain text, one key per line: `<fingerprint hex> <label>` (verified in person), or
+`<fingerprint hex> !COMPROMISED <label>` (duress received). The compromise flag wins.

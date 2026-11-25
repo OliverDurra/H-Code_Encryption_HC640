@@ -4,6 +4,30 @@ Status: experimental. The test `aead::tests::matches_spec_from_raw_primitives` r
 this construction from `HC640.encrypt_block` and one-shot Poly1305 and checks it against the
 implementation, so this document and the code cannot drift apart.
 
+## HC640 v3 block cipher
+
+128-bit block (16 bytes `x[0..15]`), 256-bit key, 16 rounds. GF(2^8) is GF(2)[z]/(z^8 + z^4 + z^3 + z + 1)
+(0x11B), and bytes are field elements with bit i as the coefficient of z^i.
+
+```
+S(x)   = A(x^-1)  with 0^-1 = 0,  A(b) = b ^ rotl8(b,1) ^ rotl8(b,2) ^ rotl8(b,3) ^ rotl8(b,4) ^ 0xC5
+P(x)   : y[i] = x[(5 i) mod 16]                                       (byte permutation)
+M(x)   : columns are bytes 4c..4c+3 (c = 0..3); within a column, with a_r = x[4c + r]:
+         y[4c + r] = 2·a_r ^ 3·a_{(r+1) mod 4} ^ a_{(r+2) mod 4} ^ a_{(r+3) mod 4}    (circ(2,3,1,1), MDS)
+F(x)   = M(P(S(x)))  (S applied to every byte)
+
+Encrypt(K, x):  for r in 0..15: x = F(x ^ rk[r]);   return x ^ rk[16]
+
+Key schedule: a = K[0..16], b = K[16..32]
+  for r in 0..16 (17 round keys):
+      RC_r = (0x9E3779B97F4A7C15F39CC0605CEDC834 * (r + 1)) mod 2^128, as 16 bytes little-endian
+      t = F(F(a ^ RC_r)) ^ b;   b = a;   a = t;   rk[r] = a
+```
+
+The implementation computes the same function bitsliced (8 or 16 or 32 blocks per pass, the S-box via
+the tower field GF((2^4)^2)), so it doesn't follow these steps literally. Test vectors:
+`tests/vectors/hc640/hc640_v3_block.json`.
+
 ## Parameters
 
 | | |

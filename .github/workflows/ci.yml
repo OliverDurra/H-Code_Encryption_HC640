@@ -1,0 +1,21 @@
+name: ci
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: rustup toolchain install stable --profile minimal --component clippy
+      - name: Tests (unit, Wycheproof, HC640 vectors)
+        run: cargo test --all-targets
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Independent Python reference vs published vectors
+        run: python3 reference/python/hc640_ref.py
+      - name: Vectors are reproducible from the code
+        run: |
+          cargo run --release --example gen_vectors
+          git diff --exit-code tests/vectors/hc640

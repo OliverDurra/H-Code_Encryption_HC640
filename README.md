@@ -8,6 +8,12 @@ core it adds things most encryption tools leave out: keys you verify by reading 
 spy-style challenge phrase with a duress code, and short-lived keys so a stolen key can't unlock old
 messages. Output can be HC640's own 640-hieroglyph alphabet, or plain ASCII.
 
+> **Reviewers and cryptanalysts:** start at [docs/REVIEW.md](docs/REVIEW.md) (claims, targets, reduced-round
+> challenges). Specs: [SPEC-v4.md](docs/SPEC-v4.md), [SPEC.md](docs/SPEC.md), [FORMAT.md](docs/FORMAT.md).
+> Threat model: [THREAT_MODEL.md](docs/THREAT_MODEL.md). Reporting: [SECURITY.md](SECURITY.md).
+> An independent Python implementation written from the specs (`reference/python/`) matches the Rust code
+> on all published vectors.
+
 > **Status: experimental, not yet independently audited.** The default mode stacks HC640's own cipher
 > with the vetted XChaCha20-Poly1305, so the data stays safe even if HC640's cipher turns out weak.
 > Don't rely on `--suite hc640` (HC640's cipher alone) for anything that matters.
@@ -56,6 +62,8 @@ and it uses XChaCha20 inside.
   after 4 of the 16 rounds ([docs/CRYPTANALYSIS.md](docs/CRYPTANALYSIS.md), [proof/](proof/)).
 - **Test vectors:** 2,044 Wycheproof cases plus RFC/FIPS vectors for every standard primitive.
 - **Fuzzing:** 11 libFuzzer targets over every parser of untrusted input; found and fixed two bugs.
+- **Independent implementation:** a Python version written from the specs matches Rust on all 47 HC640 vectors.
+- **Dependencies:** `cargo audit` reports no known vulnerabilities in any of the 80 crates.
 - **Constant-time:** HC640's cipher has no lookup tables, checked with a timing-leak test.
 - **Not done yet:** independent audit. HC640 v3 with AVX2 is about 6× faster than v2 but still ~14× slower than ChaCha20.
 
@@ -73,6 +81,21 @@ $B decrypt --identity bob.sec --from alice.pub < msg.txt
 ```
 
 A one-page summary is in [docs/OVERVIEW.md](docs/OVERVIEW.md). The sections below cover each feature in detail.
+
+### Repository map
+
+| Path | What |
+|---|---|
+| `src/v4.rs`, `src/cipher.rs` | HC640 v4 (ARX stream cipher) and v3 (SPN block cipher) |
+| `src/aead.rs`, `src/suite.rs` | XHC640-Poly1305 and the cipher suites / cascades |
+| `src/format.rs`, `src/stream.rs` | message and stream formats |
+| `src/pq.rs`, `src/epoch.rs`, `src/pairing.rs`, `src/trust.rs`, `src/words.rs` | keys, forward secrecy, pairing/duress, verification, word list |
+| `docs/` | specs, format reference, threat model, review guide, cryptanalysis log and raw outputs |
+| `tests/` | Wycheproof and RFC vectors (`kat.rs`), HC640's own vectors (`hc640_vectors.rs`) |
+| `reference/python/` | independent implementation from the specs |
+| `proof/` | SAT / MILP active-S-box proofs and the tower-field derivation |
+| `examples/` | cryptanalysis suites, benchmarks, vector and fuzz-corpus generators |
+| `fuzz/` | libFuzzer targets |
 
 ## Design
 

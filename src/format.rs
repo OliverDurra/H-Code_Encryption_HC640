@@ -1,10 +1,12 @@
 //! HC640 message container and renderers.
 //!
-//! Binary (v7):
+//! Binary (version 9; full byte-level reference in docs/FORMAT.md):
 //!   version (1) || kdf (1) || [kdf params] || nonce (24) || suite (1) || ciphertext || tag(s)
 //!
-//!   suite = 1  XHC640-Poly1305                                  (16-byte tag)
-//!   suite = 2  cascade: XChaCha20-Poly1305 then XHC640-Poly1305 (2 x 16-byte tags, default)
+//!   suite = 1  XHC640-Poly1305 (v3)                                (16-byte tag)
+//!   suite = 2  cascade: XChaCha20-Poly1305 then XHC640-Poly1305    (2 x 16-byte tags)
+//!   suite = 3  HC640v4-Poly1305                                    (16-byte tag)
+//!   suite = 4  cascade-v4: XChaCha20-Poly1305 then HC640v4-Poly1305 (2 x 16-byte tags, default)
 //!
 //! Plaintext inside the ciphertext:
 //!   0x00 || message                                (unsigned)
