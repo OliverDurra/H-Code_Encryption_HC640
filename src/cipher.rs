@@ -106,41 +106,44 @@ impl Lane for u128 {
     }
 }
 
-/// 256-bit plane: 16 blocks. Plain array ops that LLVM vectorises to AVX2 inside `#[target_feature]`.
+/// Wide plane of N x u64 = 4N blocks: W<4> (256 bits, 16 blocks) maps onto AVX2 registers and
+/// W<8> (512 bits, 32 blocks) onto AVX-512, when compiled inside the matching `#[target_feature]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct W4([u64; 4]);
+pub(crate) struct W<const N: usize>([u64; N]);
+pub(crate) type W4 = W<4>;
+pub(crate) type W8 = W<8>;
 
-macro_rules! w4_op {
+macro_rules! w_op {
     ($tr:ident, $f:ident, $op:tt) => {
-        impl core::ops::$tr for W4 {
-            type Output = W4;
+        impl<const N: usize> core::ops::$tr for W<N> {
+            type Output = W<N>;
             #[inline(always)]
-            fn $f(self, o: W4) -> W4 {
-                W4([self.0[0] $op o.0[0], self.0[1] $op o.0[1], self.0[2] $op o.0[2], self.0[3] $op o.0[3]])
+            fn $f(self, o: W<N>) -> W<N> {
+                W(core::array::from_fn(|i| self.0[i] $op o.0[i]))
             }
         }
     };
 }
-w4_op!(BitXor, bitxor, ^);
-w4_op!(BitAnd, bitand, &);
-w4_op!(BitOr, bitor, |);
+w_op!(BitXor, bitxor, ^);
+w_op!(BitAnd, bitand, &);
+w_op!(BitOr, bitor, |);
 
-impl Lane for W4 {
+impl<const N: usize> Lane for W<N> {
     #[inline(always)]
     fn zero() -> Self {
-        W4([0; 4])
+        W([0; N])
     }
     #[inline(always)]
     fn splat16(m: u16) -> Self {
-        W4([m as u64 * 0x0001_0001_0001_0001; 4])
+        W([m as u64 * 0x0001_0001_0001_0001; N])
     }
     #[inline(always)]
     fn shr(self, k: u32) -> Self {
-        W4(self.0.map(|x| x >> k))
+        W(self.0.map(|x| x >> k))
     }
     #[inline(always)]
     fn shl(self, k: u32) -> Self {
-        W4(self.0.map(|x| x << k))
+        W(self.0.map(|x| x << k))
     }
 }
 
@@ -365,6 +368,32 @@ fn encrypt_core_avx2(rkp: &[[W4; 8]; ROUNDS + 1], p: &mut [W4; 8]) {
     encrypt_core(rkp, p, ROUNDS)
 }
 
+/// The same code compiled with AVX-512F: W8 (8 x u64) operations map onto 512-bit registers.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+fn encrypt_core_avx512(rkp: &[[W8; 8]; ROUNDS + 1], p: &mut [W8; 8]) {
+    encrypt_core(rkp, p, ROUNDS)
+}
+
+fn have_avx512() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx512f")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// AVX-512 is opt-in (`HC640_AVX512=1`). On the Intel Xeon it was measured on, 512-bit integer
+/// ops issue on fewer ports and can lower the clock, so it ran no faster than AVX2 (104 vs 103 MB/s)
+/// and could slow other code on the core. CPUs with full-width 512-bit units may gain.
+pub fn use_avx512() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| have_avx512() && std::env::var("HC640_AVX512").is_ok_and(|v| v == "1"))
+}
+
 fn have_avx2() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
@@ -376,19 +405,30 @@ fn have_avx2() -> bool {
     }
 }
 
-/// 16 blocks -> 256-bit planes (two 8-block transposes).
-fn to_planes16(blocks: &[[u8; 16]; 16]) -> [W4; 8] {
-    let a = to_planes(blocks[..8].try_into().unwrap());
-    let b = to_planes(blocks[8..].try_into().unwrap());
-    core::array::from_fn(|j| W4([a[j] as u64, (a[j] >> 64) as u64, b[j] as u64, (b[j] >> 64) as u64]))
+/// 4N blocks -> N-word wide planes (one 8-block transpose per pair of u64 words).
+fn to_planes_wide<const N: usize>(blocks: &[[u8; 16]]) -> [W<N>; 8] {
+    debug_assert_eq!(blocks.len(), 4 * N);
+    let mut out = [W([0u64; N]); 8];
+    for (g, chunk) in blocks.chunks_exact(BATCH).enumerate() {
+        let p = to_planes(chunk.try_into().unwrap());
+        for j in 0..8 {
+            out[j].0[2 * g] = p[j] as u64;
+            out[j].0[2 * g + 1] = (p[j] >> 64) as u64;
+        }
+    }
+    out
 }
 
-fn from_planes16(p: &[W4; 8], blocks: &mut [[u8; 16]; 16]) {
-    let a: Planes = core::array::from_fn(|j| p[j].0[0] as u128 | (p[j].0[1] as u128) << 64);
-    let b: Planes = core::array::from_fn(|j| p[j].0[2] as u128 | (p[j].0[3] as u128) << 64);
-    let (lo, hi) = blocks.split_at_mut(8);
-    from_planes(&a, lo.try_into().unwrap());
-    from_planes(&b, hi.try_into().unwrap());
+fn from_planes_wide<const N: usize>(p: &[W<N>; 8], blocks: &mut [[u8; 16]]) {
+    for (g, chunk) in blocks.chunks_exact_mut(BATCH).enumerate() {
+        let q: Planes = core::array::from_fn(|j| p[j].0[2 * g] as u128 | (p[j].0[2 * g + 1] as u128) << 64);
+        from_planes(&q, chunk.try_into().unwrap());
+    }
+}
+
+/// Replicate 8-block round-key planes into N-word wide planes.
+fn widen_keys<const N: usize>(rkp: &[Planes; ROUNDS + 1]) -> [[W<N>; 8]; ROUNDS + 1] {
+    core::array::from_fn(|r| core::array::from_fn(|j| W(core::array::from_fn(|i| if i % 2 == 0 { rkp[r][j] as u64 } else { (rkp[r][j] >> 64) as u64 }))))
 }
 
 fn single_to_planes(b: &[u8; 16]) -> Planes {
@@ -407,12 +447,15 @@ pub struct Hc640 {
     rk: [[u8; BLOCK]; ROUNDS + 1],
     /// Round keys pre-bitsliced and replicated into all 8 lanes.
     rkp: [Planes; ROUNDS + 1],
-    /// The same, for 256-bit (16-block) planes.
+    /// The same, for 256-bit (16-block) and 512-bit (32-block) planes.
     rkp16: [[W4; 8]; ROUNDS + 1],
+    rkp32: [[W8; 8]; ROUNDS + 1],
 }
 
-/// Blocks per call of the wide (AVX2-capable) path.
+/// Blocks per call of the 256-bit (AVX2-capable) path.
 pub const WIDE: usize = 16;
+/// Blocks per call of the 512-bit (AVX-512-capable) path.
+pub const WIDER: usize = 32;
 
 impl Hc640 {
     /// Key schedule: a 256-bit Feistel network whose round function F is two key-less
@@ -438,8 +481,9 @@ impl Hc640 {
             *out = a;
         }
         let rkp: [Planes; ROUNDS + 1] = core::array::from_fn(|r| to_planes(&[rk[r]; BATCH]));
-        let rkp16 = core::array::from_fn(|r| core::array::from_fn(|j| W4([rkp[r][j] as u64, (rkp[r][j] >> 64) as u64, rkp[r][j] as u64, (rkp[r][j] >> 64) as u64])));
-        Hc640 { rk, rkp, rkp16 }
+        let rkp16 = widen_keys(&rkp);
+        let rkp32 = widen_keys(&rkp);
+        Hc640 { rk, rkp, rkp16, rkp32 }
     }
 
     /// Encrypts 8 independent blocks at once (the fast path; CTR uses this).
@@ -459,7 +503,7 @@ impl Hc640 {
     /// Encrypts 16 independent blocks at once: AVX2 when the CPU has it, otherwise the same
     /// computation on portable 4 x u64 lanes. CTR keystream uses this.
     pub fn encrypt_blocks16(&self, blocks: &mut [[u8; BLOCK]; WIDE]) {
-        let mut p = to_planes16(blocks);
+        let mut p = to_planes_wide::<4>(blocks);
         if have_avx2() {
             #[cfg(target_arch = "x86_64")]
             // SAFETY: the CPU supports AVX2 (checked at runtime just above).
@@ -469,15 +513,41 @@ impl Hc640 {
         } else {
             encrypt_core(&self.rkp16, &mut p, ROUNDS);
         }
-        from_planes16(&p, blocks);
+        from_planes_wide(&p, blocks);
+    }
+
+    /// Encrypts 32 independent blocks at once: AVX-512 when enabled (see `use_avx512`) and present,
+    /// otherwise two 16-block calls (AVX2 or portable).
+    pub fn encrypt_blocks32(&self, blocks: &mut [[u8; BLOCK]; WIDER]) {
+        if use_avx512() {
+            let mut p = to_planes_wide::<8>(blocks);
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: the CPU supports AVX-512F (checked at runtime just above).
+            unsafe {
+                encrypt_core_avx512(&self.rkp32, &mut p)
+            }
+            from_planes_wide(&p, blocks);
+        } else {
+            let (lo, hi) = blocks.split_at_mut(WIDE);
+            self.encrypt_blocks16(lo.try_into().unwrap());
+            self.encrypt_blocks16(hi.try_into().unwrap());
+        }
+    }
+
+    /// The 32-block path forced onto portable lanes, for tests and benchmarks.
+    #[doc(hidden)]
+    pub fn encrypt_blocks32_portable(&self, blocks: &mut [[u8; BLOCK]; WIDER]) {
+        let mut p = to_planes_wide::<8>(blocks);
+        encrypt_core(&self.rkp32, &mut p, ROUNDS);
+        from_planes_wide(&p, blocks);
     }
 
     /// The 16-block path forced onto portable lanes, for tests and benchmarks.
     #[doc(hidden)]
     pub fn encrypt_blocks16_portable(&self, blocks: &mut [[u8; BLOCK]; WIDE]) {
-        let mut p = to_planes16(blocks);
+        let mut p = to_planes_wide::<4>(blocks);
         encrypt_core(&self.rkp16, &mut p, ROUNDS);
-        from_planes16(&p, blocks);
+        from_planes_wide(&p, blocks);
     }
 
     /// Round keys, for cryptanalysis only.
@@ -603,6 +673,41 @@ mod tests {
             let mut port = blocks;
             c.encrypt_blocks16_portable(&mut port);
             assert_eq!(port, expect, "portable wide path differs");
+        }
+    }
+
+    /// The 32-block path (AVX-512 if present, and the forced-portable one) must equal four 8-block calls.
+    #[test]
+    fn wider_path_matches_8_block_path() {
+        let c = Hc640::new(&core::array::from_fn(|i| (i * 11 + 3) as u8));
+        let mut seed = 0x5eed_0bad_8765_4321u64;
+        for _ in 0..30 {
+            let blocks: [[u8; 16]; WIDER] = core::array::from_fn(|_| {
+                core::array::from_fn(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed as u8
+                })
+            });
+            let mut expect = blocks;
+            for chunk in expect.chunks_exact_mut(8) {
+                c.encrypt_blocks(chunk.try_into().unwrap());
+            }
+            let mut wide = blocks;
+            c.encrypt_blocks32(&mut wide);
+            assert_eq!(wide, expect, "wider (avx512 = {}) path differs", use_avx512());
+            if have_avx512() {
+                let mut p = to_planes_wide::<8>(&blocks);
+                // SAFETY: AVX-512F is present (checked just above).
+                unsafe { encrypt_core_avx512(&c.rkp32, &mut p) };
+                let mut direct = blocks;
+                from_planes_wide(&p, &mut direct);
+                assert_eq!(direct, expect, "AVX-512 core differs");
+            }
+            let mut port = blocks;
+            c.encrypt_blocks32_portable(&mut port);
+            assert_eq!(port, expect, "portable wider path differs");
         }
     }
 

@@ -81,7 +81,7 @@ A one-page summary is in [docs/OVERVIEW.md](docs/OVERVIEW.md). The sections belo
 | Block cipher | HC640: 16-round SPN, 128-bit block, 256-bit key |
 | S-box | GF(2^8) inverse + affine map, constant `0xC5`; computed bitsliced via the tower field GF((2^4)^2) (no tables), 8 blocks at a time |
 | Linear layer (v3) | byte permutation `i ← 5i mod 16`, then MixColumns: the MDS matrix circ(2,3,1,1) per 4-byte column. Wide-trail: branch number 5, ≥ 25 active S-boxes per 4 rounds (both proven) |
-| Implementation | the whole cipher runs on the bitsliced state; blocks are transposed once per encryption. 16 blocks per pass on 256-bit lanes, compiled for AVX2 and chosen at runtime (portable fallback, identical output) |
+| Implementation | the whole cipher runs on the bitsliced state; blocks are transposed once per encryption. 16 blocks per pass on 256-bit lanes, compiled for AVX2 and chosen at runtime (portable fallback, identical output). A 32-block AVX-512 path is opt-in (`HC640_AVX512=1`) |
 | Key schedule | 256-bit Feistel; round function = 2 key-less HC640 rounds + constant |
 | AEAD | **XHC640-Poly1305**: 24-byte random-safe nonce, 16-byte tag, associated data. Spec: [docs/SPEC.md](docs/SPEC.md) |
 | Suites | `cascade` (default): XChaCha20-Poly1305 then XHC640-Poly1305, keys from HMAC-SHA256(master, label), both tags must verify. `hc640`: XHC640-Poly1305 only. The suite byte is authenticated, so it can't be downgraded. |
@@ -316,8 +316,10 @@ each message needs.
 1. **Speed.** v3 removed the per-round transposes and shrank the S-box circuit (4× faster). What's
    left is structural: an 8-bit S-box SPN in portable code tops out around 50–200 MB/s, and small
    messages pay for two key schedules. Matching ChaCha would take an add-rotate-XOR design, which is a
-   different cipher. AVX2 is done (1.7× on the block cipher). AVX-512 (32 blocks per pass) is the next
-   step on CPUs that have it.
+   different cipher. AVX2 is done (1.7× on the block cipher). AVX-512 (32 blocks per pass, 512-bit
+   registers) is implemented and tested, but on the Intel Xeon it was measured on it ran no faster than
+   AVX2 (104 vs 103 MB/s for the block cipher). 512-bit integer ops issue on fewer ports there and can
+   lower the clock. So it's opt-in with `HC640_AVX512=1`, for CPUs with full-width 512-bit units.
 2. **Independent cryptanalysis**, published and lasting years.
 3. **Standardization.**
 
@@ -338,8 +340,8 @@ each message needs.
   The trusted-keys file is local and plain text: anyone who can write to your account can add to it.
 - **Fixed in format v8:** fingerprints used to cover only the signing keys, so the encryption half of a `.pub`
   could be swapped without changing the fingerprint. They now cover the whole key, and a regression test checks it.
-- **Constant-time:** by construction, checked with a dudect-style timing test on both the portable and AVX2
-  paths (3 runs each, all |t| < 4.5). That test is not proof; re-check on each platform. (An earlier
+- **Constant-time:** by construction, checked with a dudect-style timing test on the portable, AVX2 and
+  AVX-512 paths (3 runs each, all |t| < 4.5). That test is not proof; re-check on each platform. (An earlier
   version of the test prepared its two input classes differently and reported a false leak of about 3 ns
   in 1,800 ns. Inputs are now prepared identically.)
 - **Cryptanalysis:** round 1 found two flaws (weak mixing layer, weak key schedule); both are fixed.

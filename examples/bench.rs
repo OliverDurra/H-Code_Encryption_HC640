@@ -39,8 +39,11 @@ fn main() {
         let t8 = mbps(n * 16 * 16, || for _ in 0..n * 2 { c.encrypt_blocks(&mut b8); std::hint::black_box(&b8); });
         let tp = mbps(n * 16 * 16, || for _ in 0..n { c.encrypt_blocks16_portable(&mut b16); std::hint::black_box(&b16); });
         let tw = mbps(n * 16 * 16, || for _ in 0..n { c.encrypt_blocks16(&mut b16); std::hint::black_box(&b16); });
-        println!("\nHC640 block cipher: 8-block (u128) {t8:.1} MB/s | 16-block portable {tp:.1} MB/s | 16-block {} {tw:.1} MB/s",
-            if std::is_x86_feature_detected!("avx2") { "AVX2" } else { "(no AVX2)" });
+        let mut b32 = [[0u8; 16]; 32];
+        let t32 = mbps(n * 16 * 16, || for _ in 0..n / 2 { c.encrypt_blocks32(&mut b32); std::hint::black_box(&b32); });
+        println!("\nHC640 block cipher: 8-block (u128) {t8:.1} MB/s | 16-block portable {tp:.1} | 16-block {} {tw:.1} | 32-block {} {t32:.1} MB/s",
+            if std::is_x86_feature_detected!("avx2") { "AVX2" } else { "(no AVX2)" },
+            if std::is_x86_feature_detected!("avx512f") { "AVX-512" } else { "(no AVX-512)" });
     }
 
     // dudect-style timing-leak check: all-zero blocks vs random blocks, randomly interleaved,
@@ -50,7 +53,7 @@ fn main() {
     let mut next = || { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; rng };
     let stats = |v: &mut Vec<f64>| { v.sort_by(|x, y| x.partial_cmp(y).unwrap()); v.truncate(v.len() * 9 / 10);
         let m = v.iter().sum::<f64>() / v.len() as f64; (m, v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / v.len() as f64, v.len() as f64) };
-    for wide in [false, true] {
+    for wide in [0usize, 1, 2] {
         for _ in 0..3 {
             // Prepare every input first; both classes are then loaded by the same copy.
             let inputs: Vec<(bool, [[u8; 16]; 16])> = (0..200_000)
@@ -65,19 +68,23 @@ fn main() {
             for (class0, input) in &inputs {
                 let class0 = *class0;
                 let mut blk = std::hint::black_box(*input);
+                let mut blk32 = [[0u8; 16]; 32];
+                blk32[..16].copy_from_slice(&blk);
+                blk32[16..].copy_from_slice(&blk);
                 let t = Instant::now();
-                if wide {
-                    c.encrypt_blocks16(&mut blk);
-                } else {
-                    c.encrypt_blocks((&mut blk[..8]).try_into().unwrap());
+                match wide {
+                    2 => c.encrypt_blocks32(&mut blk32),
+                    1 => c.encrypt_blocks16(&mut blk),
+                    _ => c.encrypt_blocks((&mut blk[..8]).try_into().unwrap()),
                 }
+                std::hint::black_box(&blk32);
                 let ns = t.elapsed().as_nanos() as f64;
                 std::hint::black_box(blk);
                 if class0 { z.push(ns) } else { r.push(ns) }
             }
             let (m0, v0, n0) = stats(&mut z); let (m1, v1, n1) = stats(&mut r);
             println!("timing {}: zeros {m0:.0} ns, random {m1:.0} ns, Welch t = {:+.2} (|t| < 4.5: no leak detected)",
-                if wide { "16-block" } else { " 8-block" }, (m0 - m1) / (v0 / n0 + v1 / n1).sqrt());
+                ["  8-block", " 16-block", " 32-block"][wide], (m0 - m1) / (v0 / n0 + v1 / n1).sqrt());
         }
     }
 }

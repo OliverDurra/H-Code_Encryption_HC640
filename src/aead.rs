@@ -18,7 +18,7 @@
 //! Limits: 2^56 blocks (1 EiB) per message. Nonces may be random: the full 192-bit nonce
 //! must not repeat, and q random nonces collide with probability ~q^2 / 2^193.
 
-use crate::cipher::{Hc640, BLOCK, WIDE};
+use crate::cipher::{Hc640, BATCH, BLOCK, WIDE, WIDER};
 use poly1305::universal_hash::{KeyInit, UniversalHash};
 use poly1305::Poly1305;
 
@@ -50,13 +50,39 @@ fn counter_block(inner: &[u8; INNER_NONCE], i: u64) -> [u8; BLOCK] {
     b
 }
 
-/// XOR `data` with keystream blocks starting at counter `start`.
+/// XOR `data` with keystream blocks starting at counter `start`. Picks the widest batch that the
+/// remaining data can use: 32 blocks (AVX-512, if enabled), 16 (AVX2) or 8, so short messages don't compute
+/// keystream they throw away.
 fn ctr(c: &Hc640, inner: &[u8; INNER_NONCE], start: u64, data: &mut [u8]) {
-    for (g, group) in data.chunks_mut(BLOCK * WIDE).enumerate() {
-        let base = start + (g * WIDE) as u64;
-        let mut ks: [[u8; BLOCK]; WIDE] = core::array::from_fn(|j| counter_block(inner, base + j as u64));
-        c.encrypt_blocks16(&mut ks);
-        group.iter_mut().zip(ks.iter().flatten()).for_each(|(d, k)| *d ^= k);
+    fn apply<const N: usize>(c: &Hc640, inner: &[u8; INNER_NONCE], base: u64, chunk: &mut [u8]) {
+        let mut ks: [[u8; BLOCK]; N] = core::array::from_fn(|j| counter_block(inner, base + j as u64));
+        match N {
+            WIDER => c.encrypt_blocks32((&mut ks[..]).try_into().unwrap()),
+            WIDE => c.encrypt_blocks16((&mut ks[..]).try_into().unwrap()),
+            _ => c.encrypt_blocks((&mut ks[..]).try_into().unwrap()),
+        }
+        chunk.iter_mut().zip(ks.iter().flatten()).for_each(|(d, k)| *d ^= k);
+    }
+    let mut block = start;
+    let mut rest = data;
+    while !rest.is_empty() {
+        let blocks_left = rest.len().div_ceil(BLOCK);
+        let n = if blocks_left > WIDE && crate::cipher::use_avx512() {
+            WIDER
+        } else if blocks_left > BATCH {
+            WIDE
+        } else {
+            BATCH
+        };
+        let take = rest.len().min(n * BLOCK);
+        let (chunk, tail) = rest.split_at_mut(take);
+        match n {
+            WIDER => apply::<WIDER>(c, inner, block, chunk),
+            WIDE => apply::<WIDE>(c, inner, block, chunk),
+            _ => apply::<BATCH>(c, inner, block, chunk),
+        }
+        block += n as u64;
+        rest = tail;
     }
 }
 

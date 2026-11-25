@@ -45,5 +45,5 @@ and protections most tools leave out.
 ## Roadmap
 
 1. ~~SAT proofs~~ Done: single-trail security proven at 4 rounds (v3).
-2. ~~Speed redesign~~ v3 is 4× faster, and AVX2 adds 1.7×. Next: AVX-512.
+2. ~~Speed redesign~~ v3 is 4× faster, and AVX2 adds 1.7×. AVX-512 is opt-in (no gain on the CPU tested).
 3. Independent audit and public cryptanalysis.
