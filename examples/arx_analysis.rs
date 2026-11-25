@@ -182,6 +182,6 @@ fn main() {
     println!("monobit z {:+.2} (|z| < 4 ok) | byte chi2 {chi:.0} (ok 180..340) | pair chi2 {chi2:.0} (ok 64100..67000)", (ones as f64 - n * 4.0) / (n * 2.0).sqrt());
 
     println!("\n== Summary ==");
-    println!("bias distinguisher reaches: HC640 v4 {v4_broken} of 16 rounds | ChaCha {cc_broken} of 20 rounds (same test)");
-    println!("HC640 v4 margin vs this test: {} rounds | ChaCha20: {} rounds", 16 - v4_broken, 20 - cc_broken);
+    println!("bias distinguisher reaches: HC640 v4 {v4_broken} of {} rounds | ChaCha {cc_broken} of 20 rounds (same test)", hc640::v4::ROUNDS);
+    println!("HC640 v4 margin vs this test: {} rounds | ChaCha20: {} rounds", hc640::v4::ROUNDS - v4_broken, 20 - cc_broken);
 }

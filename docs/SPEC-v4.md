@@ -1,4 +1,4 @@
-# HC640 v4 (ARX stream cipher) and HC640v4-Poly1305 — specification v1
+# HC640 v4 (ARX stream cipher) and HC640v4-Poly1305 — specification v2 (20 rounds)
 
 Status: experimental. Reference: `src/v4.rs`. The test `g_and_rounds_are_blake2b` proves the core
 permutation is BLAKE2b's: computing BLAKE2b-512("") with v4's code matches the `blake2` crate.
@@ -11,7 +11,7 @@ HC640 v4 is built from the most-studied 64-bit ARX parts rather than new constan
 |---|---|---|
 | State | 16 × 64-bit words (1024 bits), 4×4 | BLAKE2b |
 | G | BLAKE2b's G, no message words; rotations 32, 24, 16, 63 | BLAKE2b (2012) |
-| Rounds | 16, alternating column / diagonal | ChaCha's structure |
+| Rounds | **20**, alternating column / diagonal (v1 had 16) | ChaCha's structure; ChaCha20's margin |
 | Mode | counter-mode keystream with feed-forward | ChaCha |
 | Nonce | 192 bits, native | — |
 
@@ -30,9 +30,9 @@ D = cbbb9d5dc1059ed8 629a292a367cd507 9159015a3070dd17 152fecd8f70e5939
 
 G(a,b,c,d):  a += b; d = (d ^ a) >>> 32;  c += d; b = (b ^ c) >>> 24;
              a += b; d = (d ^ a) >>> 16;  c += d; b = (b ^ c) >>> 63;
-round r (r = 0..15): r even: G(0,4,8,12) G(1,5,9,13) G(2,6,10,14) G(3,7,11,15)
+round r (r = 0..19): r even: G(0,4,8,12) G(1,5,9,13) G(2,6,10,14) G(3,7,11,15)
                      r odd:  G(0,5,10,15) G(1,6,11,12) G(2,7,8,13) G(3,4,9,14)
-output = (state after 16 rounds) + (initial state), word-wise mod 2^64, 128 bytes little-endian
+output = (state after 20 rounds) + (initial state), word-wise mod 2^64, 128 bytes little-endian
 ```
 
 ## HC640v4-Poly1305 (RFC 8439 layout)
@@ -50,10 +50,10 @@ unchanged. Limits: 2^64 − 1 blocks (2^71 bytes) per (key, nonce). Random 192-b
 
 ```
 key = 000102...1f   nonce = 404142...57
-block(key, nonce, 0)[0..32] = 3b37364f80f0b3c7fe81a5e7e331063b9c9a4422009bc2809a5016667c517b49
+block(key, nonce, 0)[0..32] = ada0b1245e625d6e1c1e26879dca082a9fd5df7d32a0ef4bfb285fbdba862d50
 seal(aad = "HC640", "In the beginning was the Word"):
-  C = 9e2545d8aae241388b28140bc228e1eee6d07f2baea3b878842f31fa65
-  T = 9e7109f2c5e56e861fa02e119492a117
+  C = efcc5962b69d9c2424a95a474249fefc868208c7bc25016ce3c88be9bd
+  T = dc388c92a03a1afe2b070f4228931d15
 ```
 
 ## Use in HC640 messages

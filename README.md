@@ -45,7 +45,7 @@ and it uses XChaCha20 inside.
 | Checks you have the right person's key | no | spoken fingerprints, challenge/countersign |
 | Duress signal, forward secrecy | no | yes |
 | Several recipients, large files, passwords | no | yes |
-| Speed | ~1 GB/s | HC640 v4 alone ~1–1.9 GB/s (faster than XChaCha20); the default cascade runs both, ~300–700 MB/s |
+| Speed | ~1 GB/s | HC640 v4 alone ~0.8–1.7 GB/s (on par with XChaCha20); the default cascade runs both, ~300–600 MB/s |
 | Track record | 15+ years; WireGuard, TLS, Signal | v4's core is BLAKE2b's permutation (2012+); the construction is new and not yet audited |
 
 ### Assurance so far
@@ -83,7 +83,7 @@ A one-page summary is in [docs/OVERVIEW.md](docs/OVERVIEW.md). The sections belo
 | Linear layer (v3) | byte permutation `i ← 5i mod 16`, then MixColumns: the MDS matrix circ(2,3,1,1) per 4-byte column. Wide-trail: branch number 5, ≥ 25 active S-boxes per 4 rounds (both proven) |
 | Implementation | the whole cipher runs on the bitsliced state; blocks are transposed once per encryption. 16 blocks per pass on 256-bit lanes, compiled for AVX2 and chosen at runtime (portable fallback, identical output). A 32-block AVX-512 path is opt-in (`HC640_AVX512=1`) |
 | Key schedule | 256-bit Feistel; round function = 2 key-less HC640 rounds + constant |
-| AEAD (v4, default) | **HC640v4-Poly1305**: ARX stream cipher (BLAKE2b's permutation in ChaCha's keystream construction, 16 rounds, 1024-bit state, native 192-bit nonce) + Poly1305. Spec: [docs/SPEC-v4.md](docs/SPEC-v4.md) |
+| AEAD (v4, default) | **HC640v4-Poly1305**: ARX stream cipher (BLAKE2b's permutation in ChaCha's keystream construction, **20 rounds**, 1024-bit state, native 192-bit nonce) + Poly1305. Spec: [docs/SPEC-v4.md](docs/SPEC-v4.md) |
 | AEAD (v3) | **XHC640-Poly1305**: the v3 block cipher in the XChaCha20-Poly1305 construction. Spec: [docs/SPEC.md](docs/SPEC.md) |
 | Suites | `cascade-v4` (default): XChaCha20-Poly1305 then HC640v4-Poly1305. `hc640v4`: v4 alone. `cascade`: XChaCha20 then XHC640 (v3). `hc640`: v3 alone. Cascade keys come from HMAC-SHA256(master, label) and both tags must verify. The suite byte is authenticated, so it can't be downgraded. (Key files, pairing records and epoch secrets stay on the v3 cascade.) |
 | Password keys | Argon2id, 64 MiB, 3 passes, random 16-byte salt; params stored in the message |
@@ -291,18 +291,20 @@ files they'd be 1.3–2.6× larger.
 ## HC640v4-Poly1305 vs XChaCha20-Poly1305
 
 HC640 v4 is an add-rotate-XOR stream cipher: BLAKE2b's permutation (proven identical by a test against
-the `blake2` crate) in ChaCha's keystream construction, with a hand-written AVX2 path. Measured here:
+the `blake2` crate) in ChaCha's keystream construction, with a hand-written AVX2 path. It runs **20
+rounds**, the same count as ChaCha20. Measured here, over three runs (this machine varies by ±20%):
 
 | Message | HC640v4-Poly1305 | XChaCha20-Poly1305 | v4 / XChaCha |
 |---|---|---|---|
-| 64 B | 42 MB/s | 37 MB/s | 1.12× |
-| 1 KiB | 534 MB/s | 448 MB/s | 1.19× |
-| 64 KiB | 1,936 MB/s | 1,318 MB/s | **1.47×** |
-| 16 MiB | 1,046 MB/s | 804 MB/s | 1.30× |
-| raw keystream | 1,801 MB/s | 1,717 MB/s | 1.05× |
+| 64 B | 34 MB/s | 33 MB/s | 1.04× |
+| 1 KiB | 412 MB/s | 378 MB/s | 1.09× |
+| 64 KiB | 1,216–1,729 MB/s | 1,102–1,310 MB/s | 1.08–1.32× |
+| 16 MiB | 813–999 MB/s | 848–891 MB/s | 0.93–1.12× |
+| raw keystream | 1,180–1,738 MB/s | 1,610–1,777 MB/s | 0.73–0.98× |
 
-It does less work per byte: 16 rounds of 64-bit ARX per 128 bytes, against ChaCha20's 20 rounds of
-32-bit ARX per 64 bytes. The default `cascade-v4` runs XChaCha20 **and** v4, so it's slower than either
+In short, on par with XChaCha20. It processes 128 bytes per 20 rounds of 64-bit ARX, where ChaCha20
+processes 64 bytes per 20 rounds of 32-bit ARX. (With 16 rounds, v4 measured 1.05–1.47× XChaCha20; the
+extra 4 rounds buy ChaCha20's margin.) The default `cascade-v4` runs XChaCha20 **and** v4, so it's slower than either
 alone: about 310 MB/s for a 256 MiB stream through the CLI, against 67 MB/s with the v3 cascade.
 
 ## XHC640-Poly1305 (v3 block cipher) vs XChaCha20-Poly1305

@@ -17,8 +17,8 @@ round | HC640 v4 max |z|        | ChaCha max |z|
   6 rounds: 1024 / 1024 output bits reachable
 
 == Keystream statistics, full 16 rounds (64 MiB, all-zero key and nonce) ==
-monobit z -0.23 (|z| < 4 ok) | byte chi2 275 (ok 180..340) | pair chi2 66014 (ok 64100..67000)
+monobit z -0.06 (|z| < 4 ok) | byte chi2 229 (ok 180..340) | pair chi2 65699 (ok 64100..67000)
 
 == Summary ==
-bias distinguisher reaches: HC640 v4 3 of 16 rounds | ChaCha 3 of 20 rounds (same test)
-HC640 v4 margin vs this test: 13 rounds | ChaCha20: 17 rounds
+bias distinguisher reaches: HC640 v4 3 of 20 rounds | ChaCha 3 of 20 rounds (same test)
+HC640 v4 margin vs this test: 17 rounds | ChaCha20: 17 rounds

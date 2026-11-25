@@ -3,7 +3,8 @@
 //! Design, deliberately built from well-studied parts rather than new constants:
 //! - State: 16 x 64-bit words (1024 bits) as a 4x4 matrix, like BLAKE2b.
 //! - Core function G: BLAKE2b's G without message words (rotations 32, 24, 16, 63).
-//! - Rounds: ChaCha's structure, alternating column and diagonal rounds; 16 rounds.
+//! - Rounds: ChaCha's structure, alternating column and diagonal rounds; 20 rounds, matching
+//!   ChaCha20's margin (raised from 16 after the round-6 analysis).
 //! - Mode: ChaCha's counter-mode keystream with feed-forward (output = rounds(state) + state),
 //!   128 bytes of keystream per block.
 //!
@@ -28,7 +29,7 @@
 use poly1305::universal_hash::{KeyInit, UniversalHash};
 use poly1305::Poly1305;
 
-pub const ROUNDS: usize = 16;
+pub const ROUNDS: usize = 20;
 pub const KEY_LEN: usize = 32;
 pub const NONCE_LEN: usize = 24;
 pub const TAG_LEN: usize = 16;
@@ -90,7 +91,7 @@ fn g<W: Word>(s: &mut [W; 16], a: usize, b: usize, c: usize, d: usize) {
     s[b] = s[b].xor(s[c]).rotr(63);
 }
 
-/// `rounds` rounds (column, diagonal, column, ...) then feed-forward.
+/// `rounds` rounds (column, diagonal, column, ...) then feed-forward. ROUNDS = 20.
 #[inline(always)]
 fn permute_ff<W: Word>(input: &[W; 16], rounds: usize) -> [W; 16] {
     let mut s = *input;
@@ -120,7 +121,7 @@ fn initial_state(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], counter: u64) -> 
     [C[0], C[1], C[2], C[3], k[0], k[1], k[2], k[3], n[0], n[1], n[2], counter, D[0], D[1], D[2], D[3]]
 }
 
-/// One 128-byte keystream block with a chosen number of rounds (rounds < 16 for cryptanalysis only).
+/// One 128-byte keystream block with a chosen number of rounds (rounds < 20 for cryptanalysis only).
 #[doc(hidden)]
 pub fn block_rounds(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], counter: u64, rounds: usize) -> [u8; BLOCK_BYTES] {
     let out = permute_ff(&initial_state(key, nonce, counter), rounds);
@@ -398,8 +399,8 @@ mod tests {
         assert_eq!(hex(&ks[..32]), KAT_BLOCK0);
         assert_eq!(format!("{}{}", hex(&buf), hex(&tag)), KAT_AEAD);
     }
-    const KAT_BLOCK0: &str = "3b37364f80f0b3c7fe81a5e7e331063b9c9a4422009bc2809a5016667c517b49";
-    const KAT_AEAD: &str = "9e2545d8aae241388b28140bc228e1eee6d07f2baea3b878842f31fa659e7109f2c5e56e861fa02e119492a117";
+    const KAT_BLOCK0: &str = "ada0b1245e625d6e1c1e26879dca082a9fd5df7d32a0ef4bfb285fbdba862d50";
+    const KAT_AEAD: &str = "efcc5962b69d9c2424a95a474249fefc868208c7bc25016ce3c88be9bddc388c92a03a1afe2b070f4228931d15";
 
     /// Proof that v4's G and round structure are exactly BLAKE2b's: with an all-zero message block
     /// (the empty message), BLAKE2b-512's compression is 12 BLAKE2 rounds = 24 v4 rounds (column +

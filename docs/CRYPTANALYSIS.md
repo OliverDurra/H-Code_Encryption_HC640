@@ -157,7 +157,7 @@ minimum: UNSAT one below, and a witness trail at the value.
 - **Weaker over 2 rounds, stronger over 4.** v3's branch number is lower (5 vs 8), but its 4-round
   bound is higher (25 vs 17). 4-round blocks are what matter for the overall bound.
 
-## Round 6: HC640 v4 (ARX stream cipher) (raw: `arx-cryptanalysis-v4-raw.txt`)
+## Round 6: HC640 v4 (ARX stream cipher, now 20 rounds) (raw: `arx-cryptanalysis-v4-raw.txt`)
 
 Run: `cargo run --release --example arx_analysis` (about 20 seconds).
 
@@ -183,10 +183,10 @@ The identical test runs on a reference ChaCha, checked against the `chacha20` cr
 - This test breaks 3 rounds of both ciphers. v4's 3-round bias is stronger (774 vs 197), so v4
   diffuses slightly more slowly per round, consistent with its 64-bit words.
 - The best published attacks on ChaCha reach **7 rounds**, about 4 more than this test. Assume the same
-  gap for v4: real attacks might reach about 7–8 of its 16 rounds. That's a thinner margin than
-  ChaCha20's (7 of 20), but comparable to ChaCha12, which many cryptographers consider sufficient.
-- If more margin is wanted, 20 rounds costs about 20% of v4's speed. That's a one-constant change,
-  but it changes every v4 ciphertext.
+  gap for v4: real attacks might reach about 7–8 rounds.
+- **v4 was raised from 16 to 20 rounds** (spec v2) to match ChaCha20's margin: by this test,
+  17 of 20 rounds unbroken for both. The cost was about 20–35% of v4's speed (noisy machine), leaving it
+  on par with XChaCha20.
 - v4 is protected in the default `cascade-v4` by XChaCha20, so a break in v4 alone doesn't expose data.
 
 ## What this does NOT prove
