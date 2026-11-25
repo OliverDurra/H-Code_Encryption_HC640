@@ -8,3 +8,4 @@ pub mod format;
 pub mod glyph;
 pub mod pq;
 pub mod suite;
+pub mod words;

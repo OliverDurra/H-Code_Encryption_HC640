@@ -39,7 +39,7 @@ use argon2::{Algorithm, Argon2, Params, Version};
 
 pub const MAGIC: &str = "HC640:";
 pub const MAGIC_ASCII: &str = "HC640A:";
-pub const VERSION: u8 = 7; // v7: suite byte, cascade default
+pub const VERSION: u8 = 8; // v8: fingerprints cover the whole public key
 pub const SALT: usize = 16;
 
 const KDF_RAW: u8 = 0;

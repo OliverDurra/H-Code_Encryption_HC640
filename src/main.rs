@@ -12,7 +12,8 @@ USAGE:
   hc640 pq-keygen NAME [--unprotected]  make a post-quantum key pair: NAME.pub (share) + NAME.sec (keep);
                                         NAME.sec is passphrase-protected unless --unprotected
   hc640 protect FILE.sec                passphrase-protect an existing unprotected key file in place
-  hc640 fingerprint FILE.pub            show a public key's fingerprint (compare it in person)
+  hc640 fingerprint FILE.pub [--long]  show a key's glyph fingerprint + words to read aloud
+                                        (--long: 12 glyphs, plus the full hex)
   hc640 encrypt <SECRET> [--sign YOU.sec] [--style text|ascii|html]
                                         [--suite cascade|hc640]   stdin -> stdout
   hc640 decrypt <SECRET> [--from THEM.pub]                      stdin -> stdout
@@ -166,6 +167,7 @@ fn main() {
     // Needed before key files are loaded, so read it first.
     let pass_file: Option<String> = args.windows(2).find(|w| w[0] == "--key-passphrase-file").map(|w| w[1].clone());
     let mut unprotected = false;
+    let mut long = false;
     let mut src = None;
     let mut name: Option<String> = None;
     let mut signer: Option<pq::SecretKey> = None;
@@ -187,6 +189,10 @@ fn main() {
             }
             "--unprotected" => {
                 unprotected = true;
+                None
+            }
+            "--long" => {
+                long = true;
                 None
             }
             "--password-file" => {
@@ -257,7 +263,7 @@ fn main() {
             write_secret_file(&sec_path, &text);
             std::fs::write(&pub_path, sk.public().to_text()).unwrap_or_else(|e| die(&format!("{pub_path}: {e}")));
             eprintln!("wrote {pub_path} (share this) and {sec_path} (keep private)");
-            eprintln!("fingerprint: {}", pq::fingerprint_hex(&sk.public().fingerprint().unwrap()));
+            eprintln!("fingerprint: {}", pq::fingerprint_glyphs(&sk.public().fingerprint().unwrap()));
         }
         "protect" => {
             let path = name.unwrap_or_else(|| die("usage: hc640 protect FILE.sec"));
@@ -279,9 +285,16 @@ fn main() {
         "fingerprint" => {
             let path = name.unwrap_or_else(|| die("usage: hc640 fingerprint FILE.pub"));
             let pk = pq::PublicKey::from_text(&read_file(&path)).unwrap_or_else(|e| die(&e));
-            match pk.fingerprint() {
-                Some(fp) => writeln!(out, "{}", pq::fingerprint_hex(&fp)).unwrap(),
-                None => die("old-format key without signing keys; no fingerprint"),
+            let fp = pk.fingerprint().unwrap_or_else(|| die("old-format key without signing keys; no fingerprint"));
+            if long {
+                let g = hc640::words::glyphs_of(&fp, 12);
+                writeln!(out, "{}", hc640::words::glyph_line(&g)).unwrap();
+                writeln!(out, "{}", hc640::words::word_line(&g)).unwrap();
+                writeln!(out, "{}", pq::fingerprint_hex(&fp)).unwrap();
+            } else {
+                let g = hc640::words::glyphs_of(&fp, 8);
+                writeln!(out, "{}", hc640::words::glyph_line(&g)).unwrap();
+                writeln!(out, "{}", hc640::words::word_line(&g)).unwrap();
             }
         }
         "encrypt" => {
@@ -336,10 +349,10 @@ fn main() {
             }
             let o = format::open_verified(secret(&src), &syms, from.as_ref()).unwrap_or_else(|e| die(&e));
             match (o.signer, o.verified) {
-                (Some(fp), true) => eprintln!("hc640: good signature from {}", pq::fingerprint_hex(&fp)),
+                (Some(fp), true) => eprintln!("hc640: good signature from {}", pq::fingerprint_glyphs(&fp)),
                 (Some(fp), false) => eprintln!(
                     "hc640: WARNING: signed by {} but NOT verified (pass --from THEM.pub to check)",
-                    pq::fingerprint_hex(&fp)
+                    pq::fingerprint_glyphs(&fp)
                 ),
                 (None, _) => {}
             }

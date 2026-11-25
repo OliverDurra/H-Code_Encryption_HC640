@@ -52,8 +52,27 @@ $B decrypt --identity alice.sec < msg.txt
 # Signed (Alice signs, Bob checks it came from Alice)
 echo "hello" | $B encrypt --to bob.pub --sign alice.sec > msg.txt
 $B decrypt --identity bob.sec --from alice.pub < msg.txt
-$B fingerprint alice.pub     # compare with Alice in person / by phone before trusting her .pub
+$B fingerprint alice.pub     # read the words aloud with Alice before trusting her .pub
 ```
+
+**Glyph fingerprints.** Every key has a fingerprint of 8 glyphs, each paired with a word to say aloud:
+
+```
+𓄦𓀀𓂗𓈡 𓂈𓀸𓁈𓄻
+idea · able · design · steel · crunch · banner · boost · jazz
+```
+
+Read the words to each other on a call or in person. If they match, the `.pub` you have is the real one.
+`--long` shows 12 glyphs/words (112 bits) plus the full hex. The fingerprint covers the **whole** public key,
+encryption and signing halves (SHA-256, domain-separated).
+
+The 640 words come from the BIP-39 English list, filtered to 4–6 letters with gloomy words removed. Tests
+enforce that every word has unique first 4 letters, sounds different (Soundex), and is at least 2 letters
+away from every other word. The list is pinned by SHA-256 in `src/words.rs`. The glyph↔word pairing is
+arbitrary by design. Check BIP-39's license terms before commercial use.
+
+Strength: 8 glyphs = 74.6 bits. To fake a key with the same 8 words, an attacker must generate ~2^74 hybrid
+key pairs, which is far beyond any known computing budget. Use `--long` when the stakes are higher.
 
 Any command takes `--style ascii` for plain letters, numbers and `-_` (email, forms, logs):
 `echo "hello" | $B encrypt --key $K --style ascii`.
@@ -113,7 +132,10 @@ Measured on this machine (`cargo run --release --example bench`):
   ML-KEM-1024 + X25519 and ML-DSA-65 + Ed25519 hybrid; breaking it means breaking both halves.
 - **Size:** a post-quantum message carries ~1,440 glyphs of overhead (the ML-KEM-1024 ciphertext is 1,568 bytes).
   A signature adds ~2,975 more. With a shared key the overhead is ~42 glyphs.
-- **Trust:** a signature proves who holds the `.sec`, not that the `.pub` you have is theirs. Compare fingerprints.
+- **Trust:** a signature proves who holds the `.sec`, not that the `.pub` you have is theirs. Read the glyph
+  fingerprint words aloud together.
+- **Fixed in format v8:** fingerprints used to cover only the signing keys, so the encryption half of a `.pub`
+  could be swapped without changing the fingerprint. They now cover the whole key, and a regression test checks it.
 - **Constant-time:** by construction, checked with a dudect-style timing test. That test is not proof;
   re-check on each platform.
 - **Cryptanalysis:** round 1 found two flaws (weak mixing layer, weak key schedule); both are fixed.

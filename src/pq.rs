@@ -13,7 +13,9 @@
 //!
 //! Signatures: hybrid ML-DSA-65 (NIST FIPS 204) + Ed25519. Both must verify.
 //! Signature block: signer fingerprint (32) || ed25519 sig (64) || ml-dsa-65 sig (3309)
-//! Fingerprint = SHA-256("HC640 fingerprint" || ed25519_pub || mldsa_pub)
+//! Fingerprint = SHA-256("HC640 fingerprint v2" || x25519_pub || mlkem_ek || ed25519_pub || mldsa_pub)
+//! It covers the WHOLE public key: encryption and signing halves. (v1 covered only the signing
+//! keys, so the encryption half of a .pub could be swapped without changing the fingerprint.)
 
 use ed25519_dalek::Signer as _;
 use hmac::{Hmac, Mac};
@@ -102,11 +104,18 @@ pub fn fingerprint_hex(fp: &[u8; FP_LEN]) -> String {
     h.as_bytes().chunks(8).map(|c| std::str::from_utf8(c).unwrap()).collect::<Vec<_>>().join(" ")
 }
 
-fn fingerprint(ed: &[u8], dsa: &[u8]) -> [u8; FP_LEN] {
+/// Glyph fingerprint shown to people: 8 glyphs (74.6 bits) and their spoken words.
+pub fn fingerprint_glyphs(fp: &[u8; FP_LEN]) -> String {
+    let g = crate::words::glyphs_of(fp, 8);
+    format!("{}  ({})", crate::words::glyph_line(&g), crate::words::word_line(&g))
+}
+
+fn fingerprint(x: &[u8], ek: &[u8], ed: &[u8], dsa: &[u8]) -> [u8; FP_LEN] {
     let mut h = Sha256::new();
-    h.update(b"HC640 fingerprint");
-    h.update(ed);
-    h.update(dsa);
+    h.update(b"HC640 fingerprint v2");
+    for part in [x, ek, ed, dsa] {
+        h.update(part);
+    }
     h.finalize().into()
 }
 
@@ -265,7 +274,7 @@ impl SecretKey {
 impl PublicKey {
     /// Fingerprint of the signing keys (None for old v1 keys that can't sign).
     pub fn fingerprint(&self) -> Option<[u8; FP_LEN]> {
-        self.verify.as_ref().map(|v| fingerprint(&v.ed, &v.dsa))
+        self.verify.as_ref().map(|v| fingerprint(&self.x, &self.ek, &v.ed, &v.dsa))
     }
 
     /// Checks a signature block. Both Ed25519 and ML-DSA-65 must verify.
@@ -278,7 +287,7 @@ impl PublicKey {
         if block[..FP_LEN] != self.fingerprint().unwrap() {
             return Err(format!(
                 "message was signed by a different key ({})",
-                fingerprint_hex(block[..FP_LEN].try_into().unwrap())
+                fingerprint_glyphs(block[..FP_LEN].try_into().unwrap())
             ));
         }
         let ed_sig = ed25519_dalek::Signature::from_bytes(block[FP_LEN..FP_LEN + ED_SIG_LEN].try_into().unwrap());
@@ -436,6 +445,18 @@ mod tests {
         }
         let other = SecretKey::generate().public();
         assert!(other.verify(b"Jesus wept", &sig).unwrap_err().contains("different key"));
+    }
+
+    /// Regression for the v1 flaw: swapping ONLY the encryption half of a public key
+    /// (keeping the signing keys) must change the fingerprint.
+    #[test]
+    fn fingerprint_covers_encryption_keys() {
+        let a = SecretKey::generate().public();
+        let b = SecretKey::generate().public();
+        let swapped_x = PublicKey { x: b.x, ek: a.ek.clone(), verify: Some(VerifyKeys { ed: a.verify.as_ref().unwrap().ed, dsa: a.verify.as_ref().unwrap().dsa.clone() }) };
+        let swapped_ek = PublicKey { x: a.x, ek: b.ek.clone(), verify: Some(VerifyKeys { ed: a.verify.as_ref().unwrap().ed, dsa: a.verify.as_ref().unwrap().dsa.clone() }) };
+        assert_ne!(a.fingerprint(), swapped_x.fingerprint());
+        assert_ne!(a.fingerprint(), swapped_ek.fingerprint());
     }
 
     #[test]
