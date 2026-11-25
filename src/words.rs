@@ -1,9 +1,10 @@
 //! HC640 glyph lexicon: each of the 640 glyphs has one spoken word, for fingerprints people
 //! can read aloud and compare.
 //!
-//! Words: 640 chosen from the BIP-39 English word list (bitcoin/bips, SHA-256 of the source list
-//! 2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda), filtered to 4-6 letters,
-//! with gloomy words removed. The checks below enforce, for the final list:
+//! Words: 640 chosen from the Monero project's English mnemonic list (BSD-3-Clause; provenance,
+//! selection and license in data/hc640_words.LICENSE), filtered to 4-7 letters, with violent,
+//! negative, ethnic, proper-noun and trademark words removed. The checks below enforce, for the
+//! final list:
 //!   - unique first 4 letters (typing 4 letters identifies a word)
 //!   - every pair differs in at least 2 letters (one typo can't turn one word into another)
 //!   - every word sounds different (unique Soundex code)
@@ -16,7 +17,7 @@ use std::sync::OnceLock;
 
 const LIST: &str = include_str!("../data/hc640_words.txt");
 /// SHA-256 of data/hc640_words.txt. Changing the list changes every fingerprint, so it is pinned.
-pub const LIST_SHA256: &str = "ac8f4da6fa01ab40aae868d241e814fa3db3036ce69e0b962896937ec355f96a";
+pub const LIST_SHA256: &str = "f4a938f97d41e304ba397271570997ccb28b00fae2a43959d540b1db2f658073";
 
 pub fn words() -> &'static [&'static str] {
     static W: OnceLock<Vec<&'static str>> = OnceLock::new();
@@ -124,7 +125,7 @@ mod tests {
         let mut prefixes = std::collections::HashSet::new();
         let mut sounds = std::collections::HashSet::new();
         for x in w {
-            assert!((4..=6).contains(&x.len()) && x.chars().all(|c| c.is_ascii_lowercase()), "{x}");
+            assert!((4..=7).contains(&x.len()) && x.chars().all(|c| c.is_ascii_lowercase()), "{x}");
             assert!(prefixes.insert(&x[..4]), "duplicate 4-letter prefix: {x}");
             assert!(sounds.insert(soundex(x)), "sounds like another word: {x}");
         }

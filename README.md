@@ -32,7 +32,7 @@ messages. Output can be HC640's own 640-hieroglyph alphabet, or plain ASCII.
 |---|---|
 | Post-quantum hybrid | ML-KEM-1024 and ML-DSA-65 (NIST FIPS 203/204), each paired with a classical algorithm |
 | Cipher cascade | XChaCha20-Poly1305 inside HC640's own HC640v4-Poly1305; both must be broken |
-| Spoken fingerprints | `idea · able · design · steel …`: read keys aloud instead of comparing hex |
+| Spoken fingerprints | `journal · upwards · cell · dosage …`: read keys aloud instead of comparing hex |
 | Challenge and countersign | Verify that someone's key is really theirs, on a call |
 | Pairing and duress | A fresh challenge phrase every call, plus a duress answer that silently signals coercion |
 | Forward secrecy | Weekly signed epoch keys; deleted keys make past messages unreadable even with the identity key |
@@ -144,12 +144,12 @@ $B fingerprint alice.pub     # read the words aloud with Alice before trusting h
 
 ```
 Alice:  hc640 phrase alice.pub      # her card
-        When someone verifies you, they will say:   "relax · remind · spirit · wagon"
-        You answer:                                 "oblige · note · extend · kick"
+        When someone verifies you, they will say:   "journal · upwards · cell · dosage"
+        You answer:                                 "banjo · rally · typist · fabrics"
 
 Bob:    hc640 verify alice.pub      # on a live call with Alice
-        1. Say to them:   "relax · remind · spirit · wagon"
-        3. Type the 4 words you heard: oblige note extend kick
+        1. Say to them:   "journal · upwards · cell · dosage"
+        3. Type the 4 words you heard: banjo rally typist fabrics
         MATCH. alice.pub is verified and recorded
 ```
 
@@ -176,10 +176,10 @@ Alice: hc640 pair accept bob --from bob.pub --identity alice.sec < invite.txt
 
 Every call:
 Bob:   hc640 challenge alice --identity bob.sec
-         1. Say to them:   "slim · defy · visa · aisle"           ← random, new every time
-Alice: hc640 respond bob slim defy visa aisle --identity alice.sec
-         Answer: "able · mango · april · deer"
-Bob:     3. Type the 4 words they answer: able mango april deer
+         1. Say to them:   "gifts · popular · nostril · coexist"           ← random, new every time
+Alice: hc640 respond bob gifts popular nostril coexist --identity alice.sec
+         Answer: "muzzle · giant · erected · lair"
+Bob:     3. Type the 4 words they answer: muzzle giant erected lair
          MATCH. The person answering holds the 'alice' pairing.
 ```
 
@@ -202,18 +202,20 @@ local clock.
 **Glyph fingerprints.** Every key has a fingerprint of 8 glyphs, each paired with a word to say aloud:
 
 ```
-𓄦𓀀𓂗𓈡 𓂈𓀸𓁈𓄻
-idea · able · design · steel · crunch · banner · boost · jazz
+𓄣𓈼𓁝𓂂 𓀺𓇄𓈫𓂫
+journal · upwards · cell · dosage · banjo · rally · typist · fabrics
 ```
 
 Read the words to each other on a call or in person. If they match, the `.pub` you have is the real one.
 `--long` shows 12 glyphs/words (112 bits) plus the full hex. The fingerprint covers the **whole** public key,
 encryption and signing halves (SHA-256, domain-separated).
 
-The 640 words come from the BIP-39 English list, filtered to 4–6 letters with gloomy words removed. Tests
-enforce that every word has unique first 4 letters, sounds different (Soundex), and is at least 2 letters
-away from every other word. The list is pinned by SHA-256 in `src/words.rs`. The glyph↔word pairing is
-arbitrary by design. Check BIP-39's license terms before commercial use.
+The 640 words are a filtered subset of the Monero project's English mnemonic word list (BSD-3-Clause;
+provenance and license in `data/hc640_words.LICENSE`). They're 4–7 letters long, with violent, negative,
+ethnic, proper-noun and trademark words removed. Tests enforce that every word has unique first 4
+letters, sounds different (Soundex), and is at least 2 letters away from every other word. The list is
+pinned by SHA-256 in `src/words.rs`, and `proof/wordlist_select.py` reproduces it exactly from Monero's
+`english.h`. The glyph↔word pairing is arbitrary by design.
 
 Strength: 8 glyphs = 74.6 bits. To fake a key with the same 8 words, an attacker must generate ~2^74 hybrid
 key pairs, which is far beyond any known computing budget. Use `--long` when the stakes are higher.
@@ -436,4 +438,5 @@ X25519 key used to load, and only failed at encryption time. Sources and SHA-256
 
 HC640 is released under the [MIT License](LICENSE). Third-party material keeps its own terms:
 - Wycheproof test vectors (`tests/vectors/wycheproof/`): Apache-2.0, see the LICENSE in that directory.
-- The word list (`data/hc640_words.txt`): derived from the BIP-39 English word list.
+- The word list (`data/hc640_words.txt`): derived from the Monero project's English word list,
+  BSD-3-Clause, see `data/hc640_words.LICENSE`.

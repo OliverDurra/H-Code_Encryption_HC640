@@ -31,46 +31,46 @@
       "fingerprint": "3c5b7a99b8d7f61534537291b0cfee0d2c4b6a89a8c7e60524436281a0bfdefd",
       "glyphs": "𓈍𓅸𓃙𓀌𓁿𓄎𓉘𓃌",
       "words": [
-        "slogan",
-        "mirror",
-        "feed",
-        "admit",
-        "cotton",
-        "habit",
-        "used",
-        "excess"
+        "tacit",
+        "nozzle",
+        "gnome",
+        "afield",
+        "dolphin",
+        "iris",
+        "voucher",
+        "gather"
       ]
     },
     {
       "fingerprint": "3d5c7b9ab9d8f71635547392b1d0ef0e2d4c6b8aa9c8e70625446382a1c0dffe",
       "glyphs": "𓈎𓆒𓇔𓉯𓃪𓁻𓁑𓂟",
       "words": [
-        "small",
-        "note",
-        "rapid",
-        "walnut",
-        "fork",
-        "copper",
-        "bubble",
-        "doctor"
+        "talent",
+        "organs",
+        "reunion",
+        "womanly",
+        "hawk",
+        "dialect",
+        "brunt",
+        "epoxy"
       ]
     },
     {
       "fingerprint": "3e5d7c9bbad9f81736557493b2d1f00f2e4d6c8baac9e80726456483a2c1e0ff",
       "glyphs": "𓈏𓆬𓁏𓉓𓅖𓉨𓃉𓁱",
       "words": [
-        "smart",
-        "owner",
-        "bridge",
-        "uphold",
-        "lesson",
-        "vital",
-        "estate",
-        "clap"
+        "tanks",
+        "pistons",
+        "boxes",
+        "virtual",
+        "metro",
+        "wife",
+        "gadget",
+        "daft"
       ]
     }
   ],
   "spec": "docs/FORMAT.md",
   "word_list": "data/hc640_words.txt",
-  "word_list_sha256": "ac8f4da6fa01ab40aae868d241e814fa3db3036ce69e0b962896937ec355f96a"
+  "word_list_sha256": "f4a938f97d41e304ba397271570997ccb28b00fae2a43959d540b1db2f658073"
 }

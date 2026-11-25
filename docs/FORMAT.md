@@ -127,7 +127,7 @@ Readers reject low-order X25519 points and ML-KEM keys that fail the FIPS 203 mo
 ```
 fp = SHA-256("HC640 fingerprint v2" || x25519_pub || mlkem_ek || ed25519_pub || mldsa65_pub)
 glyphs: v = u128 big-endian from fp[0..16]; for i in 0..n: d_i = v mod 640, v = v div 640
-words:  d_i -> line d_i of data/hc640_words.txt (SHA-256 ac8f4da6...f96a)
+words:  d_i -> line d_i of data/hc640_words.txt (SHA-256 f4a938f9...8073)
 display 8 glyphs (74.6 bits); --long 12 (111.9 bits)
 challenge = words 1-4, countersign = words 5-8
 ```
