@@ -25,6 +25,7 @@ By default it runs as a **cascade** with XChaCha20-Poly1305, so a break in eithe
 | AEAD | **XHC640-Poly1305**: 24-byte random-safe nonce, 16-byte tag, associated data. Spec: [docs/SPEC.md](docs/SPEC.md) |
 | Suites | `cascade` (default): XChaCha20-Poly1305 then XHC640-Poly1305, keys from HMAC-SHA256(master, label), both tags must verify. `hc640`: XHC640-Poly1305 only. The suite byte is authenticated, so it can't be downgraded. |
 | Password keys | Argon2id, 64 MiB, 3 passes, random 16-byte salt; params stored in the message |
+| Key files | `.sec` protected by passphrase: Argon2id + cascade AEAD, params/salt/nonce authenticated, weak params refused (< 19 MiB or < 2 passes); secrets wiped from memory on drop (best effort) |
 | Public keys | Hybrid ML-KEM-1024 (FIPS 203) + X25519, secrets combined with HMAC-SHA256 |
 | Signatures | Hybrid ML-DSA-65 (FIPS 204) + Ed25519, both must verify; sign-then-encrypt, bound to the envelope |
 | Output | `--style text`: 640 hieroglyphs (U+13000–U+1327F), 8 bytes → 7 glyphs. `--style ascii`: Base64url, 76-column lines. `--style html`: glyph page. Decrypt detects the form automatically. |
@@ -44,7 +45,7 @@ K=$($B keygen)
 echo "hello" | $B encrypt --key $K --style html > msg.html
 
 # Post-quantum public key (no shared secret needed)
-$B pq-keygen alice                                   # alice.pub (share) + alice.sec (keep private)
+$B pq-keygen alice                                   # asks for a passphrase; alice.pub (share) + alice.sec (keep private)
 echo "hello" | $B encrypt --to alice.pub > msg.txt
 $B decrypt --identity alice.sec < msg.txt
 
@@ -62,6 +63,12 @@ adds no mathematical security. All of that comes from the 256-bit key and the ci
 each glyph is 4 bytes in UTF-8, so a glyph message is ~2.6× larger on disk than ASCII. Measured on one
 post-quantum message: 1,462 glyphs = 5,830 bytes, vs 2,250 bytes as ASCII. Use glyphs for identity and
 look; use ASCII for size and compatibility.
+
+**Key files:** `.sec` files are passphrase-protected by default (Argon2id 64 MiB / 3 passes, then the
+cascade XChaCha20-Poly1305 + XHC640-Poly1305). You're asked for the passphrase whenever a key is used, or
+pass `--key-passphrase-file PATH` in scripts. `hc640 protect old.sec` upgrades an unprotected file in place:
+it writes a temp file, checks that it opens, then swaps it in. `--unprotected` on `pq-keygen` is an explicit
+opt-out, and HC640 warns every time an unprotected key is used.
 
 `--password-file PATH` reads the password from a file, for scripts. There is no
 `--password VALUE` flag on purpose: command-line arguments leak into shell history and `ps`.
@@ -115,7 +122,8 @@ Measured on this machine (`cargo run --release --example bench`):
 
 ## Known gaps (from comparing with DataLock)
 
-- `.sec` files are not passphrase-encrypted (they rely on 0600 permissions).
 - Whole message is held in memory (no chunked streaming).
 - One recipient per message.
 - No Wycheproof vectors or fuzzing yet.
+- No hardware key storage (DataLock has PKCS#11; TPM is a design target there too).
+- Memory wiping is best effort: copies the compiler or OS makes (swap, registers) aren't covered.

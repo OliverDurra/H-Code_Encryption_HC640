@@ -18,6 +18,7 @@ poly1305 = "0.9"
 rpassword = "7"
 sha2 = "0.10"
 x25519-dalek = "3"
+zeroize = "1"
 
 [profile.release]
 opt-level = 3

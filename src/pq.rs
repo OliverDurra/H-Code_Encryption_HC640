@@ -22,6 +22,7 @@ use ml_kem::kem::{Decapsulate, Encapsulate, FromSeed, KeyExport, TryKeyInit};
 use ml_kem::{EncapsulationKey, MlKem1024};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{x25519, X25519_BASEPOINT_BYTES};
+use zeroize::Zeroize;
 
 pub const X_LEN: usize = 32;
 pub const SEED_LEN: usize = 64;
@@ -42,7 +43,16 @@ const DSA_CTX: &[u8] = b"HC640 v4 signature";
 // v3 files: ML-KEM-1024 + X25519 encryption keys, ML-DSA-65 + Ed25519 signing keys.
 // (v1/v2 used ML-KEM-768; those keys are not compatible and are rejected with a clear message.)
 const PUB_PREFIX: &str = "HC640-PUBLIC-3:";
-const SEC_PREFIX: &str = "HC640-SECRET-3:";
+const SEC_PREFIX: &str = "HC640-SECRET-3:"; // unprotected (plain hex)
+/// Passphrase-protected secret key file:
+///   "HC640-SECRET-4:" base64url( m_cost (u32 BE) || t_cost (u32 BE) || lanes (1) || salt (16)
+///                                || nonce (24) || suite (1) || cascade-sealed secret (160 + 32) )
+///   wrap_key = Argon2id(passphrase, salt, m, t, lanes); AAD = prefix || every byte before the sealed part.
+const SEC_PREFIX_PROTECTED: &str = "HC640-SECRET-4:";
+const SECRET_LEN: usize = X_LEN + SEED_LEN + 64;
+/// Minimum Argon2id cost accepted in a protected key file (OWASP minimum: 19 MiB, 2 passes).
+const MIN_KEYFILE_M_KIB: u32 = 19 * 1024;
+const MIN_KEYFILE_T: u32 = 2;
 const OLD_PREFIXES: [&str; 4] = ["HC640-PUBLIC-1:", "HC640-PUBLIC-2:", "HC640-SECRET-1:", "HC640-SECRET-2:"];
 const OLD_KEY: &str = "old HC640 key file (ML-KEM-768); make a new one with `hc640 pq-keygen`";
 
@@ -62,6 +72,29 @@ pub struct SecretKey {
     seed: [u8; SEED_LEN],
     /// (ed25519 seed, ml-dsa seed)
     sign: Option<([u8; 32], [u8; 32])>,
+}
+
+impl std::fmt::Debug for SecretKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretKey([redacted])")
+    }
+}
+
+impl Drop for SecretKey {
+    /// Best-effort wipe of secret material when the key goes out of scope.
+    fn drop(&mut self) {
+        self.x.zeroize();
+        self.seed.zeroize();
+        if let Some((a, b)) = &mut self.sign {
+            a.zeroize();
+            b.zeroize();
+        }
+    }
+}
+
+/// True if this key-file text is passphrase-protected.
+pub fn is_protected(text: &str) -> bool {
+    text.trim().starts_with(SEC_PREFIX_PROTECTED)
 }
 
 pub fn fingerprint_hex(fp: &[u8; FP_LEN]) -> String {
@@ -131,9 +164,84 @@ impl SecretKey {
         Ok(out)
     }
 
-    pub fn to_text(&self) -> String {
+    fn secret_bytes(&self) -> Vec<u8> {
         let (ed, dsa) = self.sign.expect("new keys always have signing keys");
-        format!("{SEC_PREFIX}{}{}{}{}\n", hex(&self.x), hex(&self.seed), hex(&ed), hex(&dsa))
+        [self.x.as_slice(), &self.seed, &ed, &dsa].concat()
+    }
+
+    fn from_secret_bytes(b: &[u8]) -> Self {
+        SecretKey {
+            x: b[..X_LEN].try_into().unwrap(),
+            seed: b[X_LEN..96].try_into().unwrap(),
+            sign: Some((b[96..128].try_into().unwrap(), b[128..160].try_into().unwrap())),
+        }
+    }
+
+    /// Unprotected form (plain hex). Prefer `to_protected_text`.
+    pub fn to_text(&self) -> String {
+        let mut b = self.secret_bytes();
+        let t = format!("{SEC_PREFIX}{}\n", hex(&b));
+        b.zeroize();
+        t
+    }
+
+    /// Passphrase-protected form: Argon2id-derived key, cascade AEAD (XChaCha20-Poly1305 + XHC640-Poly1305).
+    pub fn to_protected_text(&self, passphrase: &[u8], kdf: crate::format::KdfParams) -> Result<String, String> {
+        use base64::Engine;
+        if passphrase.is_empty() {
+            return Err("empty passphrase".into());
+        }
+        let salt: [u8; 16] = random();
+        let nonce: [u8; 24] = random();
+        let mut head = Vec::new();
+        head.extend_from_slice(&kdf.m_cost_kib.to_be_bytes());
+        head.extend_from_slice(&kdf.t_cost.to_be_bytes());
+        head.push(kdf.lanes);
+        head.extend_from_slice(&salt);
+        head.extend_from_slice(&nonce);
+        head.push(crate::suite::Suite::Cascade as u8);
+        let mut wrap = crate::format::password_to_key(passphrase, &salt, kdf)?;
+        let aad = [SEC_PREFIX_PROTECTED.as_bytes(), &head].concat();
+        let sealed = crate::suite::seal(crate::suite::Suite::Cascade, &wrap, &nonce, &aad, self.secret_bytes());
+        wrap.zeroize();
+        head.extend_from_slice(&sealed?);
+        Ok(format!(
+            "{SEC_PREFIX_PROTECTED}{}\n",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(head)
+        ))
+    }
+
+    /// Opens a passphrase-protected key file.
+    pub fn from_protected_text(text: &str, passphrase: &[u8]) -> Result<Self, String> {
+        use base64::Engine;
+        let body = text.trim().strip_prefix(SEC_PREFIX_PROTECTED).ok_or("not a protected HC640 secret key")?;
+        let b = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body).map_err(|_| "corrupt key file")?;
+        const HEAD: usize = 4 + 4 + 1 + 16 + 24 + 1;
+        if b.len() != HEAD + SECRET_LEN + 32 {
+            return Err("corrupt key file (wrong length)".into());
+        }
+        let kdf = crate::format::KdfParams {
+            m_cost_kib: u32::from_be_bytes(b[0..4].try_into().unwrap()),
+            t_cost: u32::from_be_bytes(b[4..8].try_into().unwrap()),
+            lanes: b[8],
+        };
+        if kdf.m_cost_kib < MIN_KEYFILE_M_KIB || kdf.t_cost < MIN_KEYFILE_T || kdf.lanes == 0 {
+            return Err("key file uses dangerously weak passphrase hashing; refusing".into());
+        }
+        if kdf.m_cost_kib > (1 << 20) || kdf.t_cost > 16 || kdf.lanes > 16 {
+            return Err("key file asks for unreasonably expensive passphrase hashing; refusing".into());
+        }
+        let salt: [u8; 16] = b[9..25].try_into().unwrap();
+        let nonce: [u8; 24] = b[25..49].try_into().unwrap();
+        let suite = crate::suite::Suite::from_byte(b[49])?;
+        let mut wrap = crate::format::password_to_key(passphrase, &salt, kdf)?;
+        let aad = [SEC_PREFIX_PROTECTED.as_bytes(), &b[..HEAD]].concat();
+        let opened = crate::suite::open(suite, &wrap, &nonce, &aad, b[HEAD..].to_vec());
+        wrap.zeroize();
+        let mut secret = opened.map_err(|_| "wrong passphrase or corrupted key file")?;
+        let sk = Self::from_secret_bytes(&secret);
+        secret.zeroize();
+        Ok(sk)
     }
 
     pub fn from_text(s: &str) -> Result<Self, String> {
@@ -141,13 +249,16 @@ impl SecretKey {
         if OLD_PREFIXES.iter().any(|p| s.starts_with(p)) {
             return Err(OLD_KEY.into());
         }
-        let (b, v2) = (unhex(s.strip_prefix(SEC_PREFIX).ok_or("not an HC640 secret key")?)?, true);
-        let want = X_LEN + SEED_LEN + if v2 { 64 } else { 0 };
-        if b.len() != want {
+        if s.starts_with(SEC_PREFIX_PROTECTED) {
+            return Err("this key file is passphrase-protected".into());
+        }
+        let mut b = unhex(s.strip_prefix(SEC_PREFIX).ok_or("not an HC640 secret key")?)?;
+        if b.len() != SECRET_LEN {
             return Err("secret key has wrong length".into());
         }
-        let sign = v2.then(|| (b[96..128].try_into().unwrap(), b[128..160].try_into().unwrap()));
-        Ok(SecretKey { x: b[..X_LEN].try_into().unwrap(), seed: b[X_LEN..96].try_into().unwrap(), sign })
+        let sk = Self::from_secret_bytes(&b);
+        b.zeroize();
+        Ok(sk)
     }
 }
 
@@ -268,6 +379,45 @@ mod tests {
         assert_eq!(hdr.len(), HEADER_LEN);
         assert_eq!(decapsulate(&sk2, &hdr).unwrap(), k1);
         assert_ne!(decapsulate(&SecretKey::generate(), &hdr).unwrap(), k1);
+    }
+
+    #[test]
+    fn protected_key_file() {
+        let fast = crate::format::KdfParams { m_cost_kib: MIN_KEYFILE_M_KIB, t_cost: MIN_KEYFILE_T, lanes: 1 };
+        let sk = SecretKey::generate();
+        let text = sk.to_protected_text(b"a long passphrase", fast).unwrap();
+        assert!(is_protected(&text) && text.is_ascii());
+        assert!(!text.contains(&hex(&sk.x)), "secret must not appear in the file");
+        let back = SecretKey::from_protected_text(&text, b"a long passphrase").unwrap();
+        assert_eq!(back.secret_bytes(), sk.secret_bytes());
+        assert!(SecretKey::from_protected_text(&text, b"wrong passphrase").unwrap_err().contains("wrong passphrase"));
+        assert!(SecretKey::from_text(&text).unwrap_err().contains("passphrase-protected"));
+        // Two protections of the same key differ (fresh salt and nonce).
+        assert_ne!(text, sk.to_protected_text(b"a long passphrase", fast).unwrap());
+    }
+
+    #[test]
+    fn protected_key_file_tamper_and_downgrade() {
+        use base64::Engine;
+        let e = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let fast = crate::format::KdfParams { m_cost_kib: MIN_KEYFILE_M_KIB, t_cost: MIN_KEYFILE_T, lanes: 1 };
+        let text = SecretKey::generate().to_protected_text(b"pw-pw-pw-pw", fast).unwrap();
+        let raw = e.decode(text.trim().strip_prefix(SEC_PREFIX_PROTECTED).unwrap()).unwrap();
+        let rewrap = |r: &[u8]| format!("{SEC_PREFIX_PROTECTED}{}", e.encode(r));
+        // flip a byte anywhere: salt, nonce, ciphertext, tag
+        for i in [9, 30, 60, raw.len() - 1] {
+            let mut bad = raw.clone();
+            bad[i] ^= 1;
+            assert!(SecretKey::from_protected_text(&rewrap(&bad), b"pw-pw-pw-pw").is_err(), "byte {i}");
+        }
+        // downgrade the Argon2id cost to something cheap: refused before any work
+        let mut weak = raw.clone();
+        weak[0..4].copy_from_slice(&8u32.to_be_bytes());
+        assert!(SecretKey::from_protected_text(&rewrap(&weak), b"pw-pw-pw-pw").unwrap_err().contains("weak"));
+        // raise t_cost by one (still in range): AAD mismatch -> rejected
+        let mut t = raw.clone();
+        t[4..8].copy_from_slice(&(MIN_KEYFILE_T + 1).to_be_bytes());
+        assert!(SecretKey::from_protected_text(&rewrap(&t), b"pw-pw-pw-pw").is_err());
     }
 
     #[test]

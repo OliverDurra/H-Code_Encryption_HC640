@@ -9,7 +9,9 @@ HC640 — H-Code Encryption (EXPERIMENTAL, unreviewed; do not protect real data)
 
 USAGE:
   hc640 keygen                          print a random 256-bit key (64 hex chars)
-  hc640 pq-keygen NAME                  make a post-quantum key pair: NAME.pub (share) + NAME.sec (keep)
+  hc640 pq-keygen NAME [--unprotected]  make a post-quantum key pair: NAME.pub (share) + NAME.sec (keep);
+                                        NAME.sec is passphrase-protected unless --unprotected
+  hc640 protect FILE.sec                passphrase-protect an existing unprotected key file in place
   hc640 fingerprint FILE.pub            show a public key's fingerprint (compare it in person)
   hc640 encrypt <SECRET> [--sign YOU.sec] [--style text|ascii|html]
                                         [--suite cascade|hc640]   stdin -> stdout
@@ -18,6 +20,9 @@ USAGE:
 CIPHER SUITE (encrypt; decrypt reads it from the message):
   --suite cascade         XChaCha20-Poly1305 + XHC640-Poly1305, independent keys (default)
   --suite hc640           XHC640-Poly1305 only
+
+KEY-FILE PASSPHRASE (for protected .sec files; otherwise you are prompted):
+  --key-passphrase-file PATH   read it from a file (first line), for scripts
 
 SIGNATURES (hybrid ML-DSA-65 + Ed25519):
   --sign YOU.sec          sign the message with your key (works with any SECRET)
@@ -81,6 +86,52 @@ fn write_secret_file(path: &str, contents: &str) {
     f.write_all(contents.as_bytes()).unwrap_or_else(|e| die(&format!("{path}: {e}")));
 }
 
+fn first_line(path: &str) -> String {
+    read_file(path).lines().next().unwrap_or("").to_string()
+}
+
+/// Passphrase for a key file: from --key-passphrase-file, else the terminal (twice when creating).
+fn key_passphrase(pass_file: &Option<String>, label: &str, confirm: bool) -> String {
+    let p = match pass_file {
+        Some(f) => first_line(f),
+        None => {
+            let a = prompt(&format!("Passphrase for {label}: "));
+            if confirm && a != prompt("Confirm passphrase: ") {
+                die("passphrases do not match");
+            }
+            a
+        }
+    };
+    if p.is_empty() {
+        die("empty passphrase");
+    }
+    if confirm && p.chars().count() < 12 {
+        eprintln!("hc640: warning: passphrase is under 12 characters; a long passphrase is much safer");
+    }
+    p
+}
+
+/// Loads a .sec file, asking for its passphrase if it is protected.
+fn load_secret(path: &str, pass_file: &Option<String>) -> pq::SecretKey {
+    let text = read_file(path);
+    if pq::is_protected(&text) {
+        let p = key_passphrase(pass_file, path, false);
+        pq::SecretKey::from_protected_text(&text, p.as_bytes()).unwrap_or_else(|e| die(&format!("{path}: {e}")))
+    } else {
+        eprintln!("hc640: warning: {path} is NOT passphrase-protected; run `hc640 protect {path}`");
+        pq::SecretKey::from_text(&text).unwrap_or_else(|e| die(&format!("{path}: {e}")))
+    }
+}
+
+/// Replace a secret file atomically: write PATH.tmp (0600), fsync, rename over PATH.
+fn replace_secret_file(path: &str, contents: &str) {
+    let tmp = format!("{path}.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    write_secret_file(&tmp, contents);
+    std::fs::File::open(&tmp).and_then(|f| f.sync_all()).unwrap_or_else(|e| die(&format!("{tmp}: {e}")));
+    std::fs::rename(&tmp, path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
+}
+
 /// Turns `--password` into an actual password by prompting (twice when encrypting).
 fn resolve(src: Option<Src>, confirm: bool) -> Src {
     match src.unwrap_or_else(|| die("missing secret (--password, --key, --to, --identity, ...)")) {
@@ -112,6 +163,9 @@ fn main() {
         exit(2)
     });
 
+    // Needed before key files are loaded, so read it first.
+    let pass_file: Option<String> = args.windows(2).find(|w| w[0] == "--key-passphrase-file").map(|w| w[1].clone());
+    let mut unprotected = false;
     let mut src = None;
     let mut name: Option<String> = None;
     let mut signer: Option<pq::SecretKey> = None;
@@ -126,13 +180,21 @@ fn main() {
             "--key-file" => Some(Src::Key(parse_key(&read_file(&val())))),
             "--password" => Some(Src::PromptPassword),
             "--to" => Some(Src::Recipient(pq::PublicKey::from_text(&read_file(&val())).unwrap_or_else(|e| die(&e)))),
-            "--identity" => Some(Src::Identity(pq::SecretKey::from_text(&read_file(&val())).unwrap_or_else(|e| die(&e)))),
+            "--identity" => Some(Src::Identity(load_secret(&val(), &pass_file))),
+            "--key-passphrase-file" => {
+                val();
+                None
+            }
+            "--unprotected" => {
+                unprotected = true;
+                None
+            }
             "--password-file" => {
                 let s = read_file(&val());
                 Some(Src::Password(s.lines().next().unwrap_or("").to_string()))
             }
             "--sign" => {
-                signer = Some(pq::SecretKey::from_text(&read_file(&val())).unwrap_or_else(|e| die(&e)));
+                signer = Some(load_secret(&val(), &pass_file));
                 None
             }
             "--from" => {
@@ -156,7 +218,7 @@ fn main() {
                 };
                 None
             }
-            _ if matches!(cmd, "pq-keygen" | "fingerprint") && name.is_none() => {
+            _ if matches!(cmd, "pq-keygen" | "fingerprint" | "protect") && name.is_none() => {
                 name = Some(a.clone());
                 None
             }
@@ -185,10 +247,34 @@ fn main() {
                 }
             }
             let sk = pq::SecretKey::generate();
-            write_secret_file(&sec_path, &sk.to_text());
+            let text = if unprotected {
+                eprintln!("hc640: warning: writing {sec_path} WITHOUT a passphrase (--unprotected)");
+                sk.to_text()
+            } else {
+                let p = key_passphrase(&pass_file, &sec_path, true);
+                sk.to_protected_text(p.as_bytes(), KdfParams::default()).unwrap_or_else(|e| die(&e))
+            };
+            write_secret_file(&sec_path, &text);
             std::fs::write(&pub_path, sk.public().to_text()).unwrap_or_else(|e| die(&format!("{pub_path}: {e}")));
             eprintln!("wrote {pub_path} (share this) and {sec_path} (keep private)");
             eprintln!("fingerprint: {}", pq::fingerprint_hex(&sk.public().fingerprint().unwrap()));
+        }
+        "protect" => {
+            let path = name.unwrap_or_else(|| die("usage: hc640 protect FILE.sec"));
+            let text = read_file(&path);
+            if pq::is_protected(&text) {
+                die(&format!("{path} is already passphrase-protected"));
+            }
+            let sk = pq::SecretKey::from_text(&text).unwrap_or_else(|e| die(&format!("{path}: {e}")));
+            let p = key_passphrase(&pass_file, &path, true);
+            let protected = sk.to_protected_text(p.as_bytes(), KdfParams::default()).unwrap_or_else(|e| die(&e));
+            // Check it opens before replacing the original.
+            let back = pq::SecretKey::from_protected_text(&protected, p.as_bytes()).unwrap_or_else(|e| die(&e));
+            if back.public().to_text() != sk.public().to_text() {
+                die("internal error: protected key does not match; original left unchanged");
+            }
+            replace_secret_file(&path, &protected);
+            eprintln!("{path} is now passphrase-protected (Argon2id + XChaCha20-Poly1305 + XHC640-Poly1305)");
         }
         "fingerprint" => {
             let path = name.unwrap_or_else(|| die("usage: hc640 fingerprint FILE.pub"));
