@@ -17,7 +17,7 @@ import json, os, sys, time, argparse
 import pycryptosat
 
 here = os.path.dirname(os.path.abspath(__file__))
-layers = json.load(open(os.path.join(here, "layers.json")))
+layers = json.load(open(os.environ.get("HC640_LAYERS", os.path.join(here, "layers.json"))))
 MATS = {"differential": [int(r, 16) for r in layers["L"]], "linear": [int(r, 16) for r in layers["Mt"]]}
 
 def at_least(s, new, X, L):
@@ -47,8 +47,9 @@ def at_most(s, new, X, K):
 
 # Proven facts usable as lemmas: LEMMA[w] = minimum active S-boxes over any w consecutive rounds.
 # w=1: a non-zero difference/mask never vanishes (bijective S-box, invertible L).
-# w=2: the byte branch number, 8, proven exhaustively (examples/linear.rs) and re-proven above by SAT.
-LEMMA = {1: 1, 2: 8}
+# w=2: the byte branch number, proven exhaustively (examples/linear.rs): 5 for HC640 v3 (8 for v2).
+#      Override with --lemma 2=8 when analysing the v2 layers (proof/v2/layers.json).
+LEMMA = {1: 1, 2: 5}
 
 def build(rows, R, K, threads=None):
     s = pycryptosat.Solver(threads=threads or os.cpu_count() or 1)
