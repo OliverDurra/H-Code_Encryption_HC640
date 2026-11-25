@@ -51,7 +51,7 @@ and it uses XChaCha20 inside.
 ### Assurance so far
 
 - **Cryptanalysis of HC640's cipher:** found and fixed two design flaws. The best generic attack
-  reaches 3 of 16 rounds. A SAT solver proves every 3-round trail has ≥ 12 active S-boxes
+  reaches 3 of 16 rounds. A SAT solver proves every 3-round trail has ≥ 12 active S-boxes (≥ 13 for linear trails)
   ([docs/CRYPTANALYSIS.md](docs/CRYPTANALYSIS.md), [proof/](proof/)).
 - **Test vectors:** 2,044 Wycheproof cases plus RFC/FIPS vectors for every standard primitive.
 - **Fuzzing:** 11 libFuzzer targets over every parser of untrusted input; found and fixed two bugs.

@@ -95,17 +95,18 @@ rounds) are added as redundant constraints to speed it up.
 | Rounds | Differential trails | Linear trails | Status |
 |---|---|---|---|
 | 2 | **= 8** (SAT witness at 8) | **= 8** | matches the exhaustive branch-number proof (model validated) |
-| 3 | **≥ 12** proven | **≥ 12** proven | solver still running for higher K |
+| 3 | **≥ 12** proven | **≥ 13** proven | solver still running for higher K |
 
 What the 3-round result gives, combined with the 2-round bound:
 
 | Rounds | Proven minimum active S-boxes | Differential trail probability | Linear trail correlation |
 |---|---|---|---|
 | 4 | ≥ 16 (2 × 8) | ≤ 2^-96 | ≤ 2^-48 |
-| 5 | ≥ 20 (12 + 8) | ≤ 2^-120 | ≤ 2^-60 |
+| 5 | ≥ 20 (12 + 8) differential, ≥ 21 (13 + 8) linear | ≤ 2^-120 | ≤ 2^-63 |
 | 6 | ≥ 24 | ≤ 2^-144, below 2^-128 | ≤ 2^-72, below 2^-64 |
 
-The single-trail proof still lands at 6 rounds. To bring it down to 5, the 3-round bound has to reach 14,
+The single-trail proof still lands at 6 rounds. Linear trails are one active S-box short at 5 rounds
+(21 of the 22 needed). To bring it down to 5, the 3-round bound has to reach 14,
 or a direct 5-round run has to prove ≥ 22. Each further step costs the solver about 2–4× more time, so
 those runs are next.
 

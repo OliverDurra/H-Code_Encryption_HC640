@@ -24,7 +24,7 @@ and protections most tools leave out.
 - **Default mode:** at least as strong as XChaCha20-Poly1305 plus ML-KEM-1024. That's about 256-bit
   classical and 128-bit post-quantum security for the content, and NIST category 5 for key exchange.
 - **HC640's own cipher:** our cryptanalysis found and fixed two flaws. The best generic attack reaches
-  3 of 16 rounds, and SAT proofs show every 3-round trail has ≥ 12 active S-boxes. It hasn't been
+  3 of 16 rounds, and SAT proofs show every 3-round trail has ≥ 12 active S-boxes (≥ 13 for linear trails). It hasn't been
   attacked by anyone outside the project yet. That's why the default mode doesn't depend on it.
 
 ## Evidence
