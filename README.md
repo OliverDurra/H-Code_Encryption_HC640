@@ -55,6 +55,29 @@ $B decrypt --identity bob.sec --from alice.pub < msg.txt
 $B fingerprint alice.pub     # read the words aloud with Alice before trusting her .pub
 ```
 
+**Challenge and countersign** (verify a key the way spies confirm each other):
+
+```
+Alice:  hc640 phrase alice.pub      # her card
+        When someone verifies you, they will say:   "relax · remind · spirit · wagon"
+        You answer:                                 "oblige · note · extend · kick"
+
+Bob:    hc640 verify alice.pub      # on a live call with Alice
+        1. Say to them:   "relax · remind · spirit · wagon"
+        3. Type the 4 words you heard: oblige note extend kick
+        MATCH. alice.pub is verified and recorded
+```
+
+Bob speaks from his copy of the key and Alice answers from hers. If anyone swapped the key, Alice hears
+the wrong challenge and Bob hears the wrong countersign. `verify` never shows the expected answer, so you
+have to listen. 4-letter prefixes in any case work. Verified keys are recorded in `~/.hc640/trusted`
+(or `$HC640_HOME/trusted`, listed by `hc640 trusted`). After that, `encrypt --to` stops warning, and
+`decrypt` marks signatures `[verified in person]`. Verify both ways: Alice also runs `hc640 verify bob.pub`.
+
+Each phrase comes from **one** key's fingerprint, so a forger must match that exact fingerprint (~2^74.6 key
+pairs). A single phrase built from both people's keys would be weaker: an attacker in the middle could search
+for two of their own keys whose phrases collide, which takes only ~2^28 tries.
+
 **Glyph fingerprints.** Every key has a fingerprint of 8 glyphs, each paired with a word to say aloud:
 
 ```
@@ -132,8 +155,9 @@ Measured on this machine (`cargo run --release --example bench`):
   ML-KEM-1024 + X25519 and ML-DSA-65 + Ed25519 hybrid; breaking it means breaking both halves.
 - **Size:** a post-quantum message carries ~1,440 glyphs of overhead (the ML-KEM-1024 ciphertext is 1,568 bytes).
   A signature adds ~2,975 more. With a shared key the overhead is ~42 glyphs.
-- **Trust:** a signature proves who holds the `.sec`, not that the `.pub` you have is theirs. Read the glyph
-  fingerprint words aloud together.
+- **Trust:** a signature proves who holds the `.sec`, not that the `.pub` you have is theirs. Run
+  `hc640 verify` on a live call or in person. A voice you can't recognise, or text chat, proves nothing.
+  The trusted-keys file is local and plain text: anyone who can write to your account can add to it.
 - **Fixed in format v8:** fingerprints used to cover only the signing keys, so the encryption half of a `.pub`
   could be swapped without changing the fingerprint. They now cover the whole key, and a regression test checks it.
 - **Constant-time:** by construction, checked with a dudect-style timing test. That test is not proof;

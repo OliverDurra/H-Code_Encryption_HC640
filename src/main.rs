@@ -1,6 +1,7 @@
 use hc640::format::{self, KdfParams, KeyKind, Secret, Style, SALT};
 use hc640::pq;
 use hc640::suite::Suite;
+use hc640::trust;
 use std::io::{Read, Write};
 use std::process::exit;
 
@@ -14,6 +15,9 @@ USAGE:
   hc640 protect FILE.sec                passphrase-protect an existing unprotected key file in place
   hc640 fingerprint FILE.pub [--long]  show a key's glyph fingerprint + words to read aloud
                                         (--long: 12 glyphs, plus the full hex)
+  hc640 phrase YOU.pub                  your challenge + countersign card (for when others verify you)
+  hc640 verify THEM.pub [--answer WORDS] check someone's key by challenge and countersign, then trust it
+  hc640 trusted                         list keys you have verified in person
   hc640 encrypt <SECRET> [--sign YOU.sec] [--style text|ascii|html]
                                         [--suite cascade|hc640]   stdin -> stdout
   hc640 decrypt <SECRET> [--from THEM.pub]                      stdin -> stdout
@@ -133,6 +137,23 @@ fn replace_secret_file(path: &str, contents: &str) {
     std::fs::rename(&tmp, path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
 }
 
+fn words_of(syms: &[hc640::glyph::Symbol]) -> String {
+    hc640::words::word_line(syms)
+}
+
+fn store() -> std::path::PathBuf {
+    trust::default_store().unwrap_or_else(|| die("set HOME or HC640_HOME to keep a trusted-keys list"))
+}
+
+/// " [verified in person]" or a warning, for a fingerprint.
+fn trust_note(fp: &[u8; 32]) -> &'static str {
+    if trust::default_store().is_some_and(|s| trust::is_trusted(&s, fp)) {
+        " [verified in person]"
+    } else {
+        " [NOT verified in person: run `hc640 verify THEM.pub` on a call with them]"
+    }
+}
+
 /// Turns `--password` into an actual password by prompting (twice when encrypting).
 fn resolve(src: Option<Src>, confirm: bool) -> Src {
     match src.unwrap_or_else(|| die("missing secret (--password, --key, --to, --identity, ...)")) {
@@ -168,6 +189,7 @@ fn main() {
     let pass_file: Option<String> = args.windows(2).find(|w| w[0] == "--key-passphrase-file").map(|w| w[1].clone());
     let mut unprotected = false;
     let mut long = false;
+    let mut answer: Option<String> = None;
     let mut src = None;
     let mut name: Option<String> = None;
     let mut signer: Option<pq::SecretKey> = None;
@@ -224,7 +246,11 @@ fn main() {
                 };
                 None
             }
-            _ if matches!(cmd, "pq-keygen" | "fingerprint" | "protect") && name.is_none() => {
+            "--answer" => {
+                answer = Some(val());
+                None
+            }
+            _ if matches!(cmd, "pq-keygen" | "fingerprint" | "protect" | "phrase" | "verify") && name.is_none() => {
                 name = Some(a.clone());
                 None
             }
@@ -282,6 +308,62 @@ fn main() {
             replace_secret_file(&path, &protected);
             eprintln!("{path} is now passphrase-protected (Argon2id + XChaCha20-Poly1305 + XHC640-Poly1305)");
         }
+        "phrase" => {
+            let path = name.unwrap_or_else(|| die("usage: hc640 phrase YOU.pub"));
+            let pk = pq::PublicKey::from_text(&read_file(&path)).unwrap_or_else(|e| die(&e));
+            let fp = pk.fingerprint().unwrap_or_else(|| die("old-format key; no fingerprint"));
+            let p = trust::phrase(&fp);
+            writeln!(out, "Your key: {}", hc640::words::glyph_line(&hc640::words::glyphs_of(&fp, 8))).unwrap();
+            writeln!(out, "When someone verifies you, they will say:   \"{}\"", words_of(&p.challenge)).unwrap();
+            writeln!(out, "You answer:                                 \"{}\"", words_of(&p.countersign)).unwrap();
+            writeln!(out, "If they say anything else, STOP: the copy of your key they have is not yours.").unwrap();
+        }
+        "verify" => {
+            let path = name.unwrap_or_else(|| die("usage: hc640 verify THEM.pub"));
+            let pk = pq::PublicKey::from_text(&read_file(&path)).unwrap_or_else(|e| die(&e));
+            let fp = pk.fingerprint().unwrap_or_else(|| die("old-format key; no fingerprint"));
+            let p = trust::phrase(&fp);
+            eprintln!("Verifying {path} by challenge and countersign. Do this on a live call or in person.");
+            eprintln!("1. Say to them:   \"{}\"", words_of(&p.challenge));
+            eprintln!("2. They answer with 4 words from their own `hc640 phrase`.");
+            let heard = match answer {
+                Some(a) => a,
+                None => {
+                    eprint!("3. Type the 4 words you heard: ");
+                    let mut line = String::new();
+                    std::io::stdin().read_line(&mut line).unwrap_or_else(|e| die(&e.to_string()));
+                    line
+                }
+            };
+            match trust::countersign_matches(&fp, &heard) {
+                Ok(true) => {
+                    let st = store();
+                    trust::add_trusted(&st, &fp, &path).unwrap_or_else(|e| die(&e));
+                    eprintln!("MATCH. {path} is verified and recorded in {}", st.display());
+                }
+                Ok(false) => {
+                    eprintln!("NO MATCH. Do NOT trust {path}: the key you have is not the one they hold.");
+                    eprintln!("Someone may have swapped it. Get their key again by another route.");
+                    exit(1)
+                }
+                Err(e) => die(&format!("{e}; try again")),
+            }
+        }
+        "trusted" => {
+            let st = store();
+            let l = trust::list(&st);
+            if l.is_empty() {
+                writeln!(out, "no keys verified yet ({})", st.display()).unwrap();
+            }
+            for (hexfp, label) in l {
+                let mut fp = [0u8; 32];
+                for (i, b) in fp.iter_mut().enumerate() {
+                    *b = u8::from_str_radix(hexfp.get(2 * i..2 * i + 2).unwrap_or("00"), 16).unwrap_or(0);
+                }
+                let g = hc640::words::glyphs_of(&fp, 8);
+                writeln!(out, "{}  {}  {}", hc640::words::glyph_line(&g), words_of(&g), label).unwrap();
+            }
+        }
         "fingerprint" => {
             let path = name.unwrap_or_else(|| die("usage: hc640 fingerprint FILE.pub"));
             let pk = pq::PublicKey::from_text(&read_file(&path)).unwrap_or_else(|e| die(&e));
@@ -316,6 +398,13 @@ fn main() {
             if from.is_some() {
                 die("--from is for decrypting; to sign, use --sign YOU.sec");
             }
+            if let Src::Recipient(pk) = &src {
+                if let Some(fp) = pk.fingerprint() {
+                    if !trust::default_store().is_some_and(|s| trust::is_trusted(&s, &fp)) {
+                        eprintln!("hc640: warning: recipient key{}", trust_note(&fp));
+                    }
+                }
+            }
             if signer.as_ref().is_some_and(|k| !k.can_sign()) {
                 die("that secret key file is an old format without signing keys; run pq-keygen again");
             }
@@ -349,7 +438,7 @@ fn main() {
             }
             let o = format::open_verified(secret(&src), &syms, from.as_ref()).unwrap_or_else(|e| die(&e));
             match (o.signer, o.verified) {
-                (Some(fp), true) => eprintln!("hc640: good signature from {}", pq::fingerprint_glyphs(&fp)),
+                (Some(fp), true) => eprintln!("hc640: good signature from {}{}", pq::fingerprint_glyphs(&fp), trust_note(&fp)),
                 (Some(fp), false) => eprintln!(
                     "hc640: WARNING: signed by {} but NOT verified (pass --from THEM.pub to check)",
                     pq::fingerprint_glyphs(&fp)
