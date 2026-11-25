@@ -1,0 +1,12 @@
+[package]
+name = "hc640"
+version = "0.1.0"
+edition = "2021"
+description = "H-Code Encryption (HC640): experimental SPN cipher in CTR mode, output as 640 hieroglyphs x 5 colors"
+license = "MIT"
+
+[dependencies]
+getrandom = "0.2"
+
+[profile.release]
+opt-level = 3
