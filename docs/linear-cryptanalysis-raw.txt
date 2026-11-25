@@ -1,0 +1,37 @@
+HC640 linear cryptanalysis (16 rounds)
+
+== 1. S-box LAT ==
+best S-box correlation: 32/256 = 2^-3
+
+== 2. Linear layer as a 128x128 GF(2) matrix ==
+invertible: yes; mask propagation verified on 1000 random (mask, input) pairs
+
+== 3. Linear branch number ==
+1 active mask byte : min 12 (from byte 1 = 0x08)
+2 active mask bytes: min 9 (from bytes 1,7 = 0x08,0x40)
+linear branch number <= 9  -> any 2-round trail has >= 9 active S-boxes only if no lower case exists
+exhaustive <=3 active bytes, linear      : forward min 9, backward min 8
+exhaustive <=3 active bytes, differential: forward min 10, backward min 8
+PROVEN: linear branch number = 8 exactly
+PROVEN: differential branch number = 8 exactly
+PROVEN (wide-trail): any single differential trail over 6+ rounds has probability < 2^-128
+PROVEN: every single linear trail over 6+ rounds has |c| < 2^-64 (wide-trail bound, 24 active S-boxes)
+
+== 4. Best linear trails found (beam search, width 4000, top-4 S-box choices) ==
+  1 round(s): best |corr| = 2^-3.0    active S-boxes   1   in 000000000000000000000000000000ff  out 0236edb7c48ea85e8abe26600eb50e50
+  2 round(s): best |corr| = 2^-24.0   active S-boxes   8   in 0000e43ced00000000000000f100eda7  out 8dedd300782c37e7de6c8cd7740b8337
+  3 round(s): best |corr| = 2^-57.2   active S-boxes  19   in 00fbefeaa700000000000000ed00e4a3  out ed3048ffc4f5dfb8373e2d323e723353
+  4 round(s): best |corr| = 2^-102.2  active S-boxes  34   in 00fbefeaa700000000000000ed00e4a3  out 96544b4cf2bfde696a5999aa9a57f21e
+  5 round(s): best |corr| = 2^-147.2  active S-boxes  49   in 00fbefeaa700000000000000ed00e4a3  out 56c041c804225574c347f09fc8e0757b
+  6 round(s): best |corr| = 2^-189.2  active S-boxes  63   in 00fbefeaa700000000000000ed00e4a3  out 1052b894403d760cb4ce5df6aec42365
+
+== 5. Empirical correlation of the best trails (real reduced-round encryption) ==
+  1 round(s): predicted |c| = 2^-3.0, measured c = +0.125026 (2^-3.0), noise 2^-11.0 with 2^22 samples -> DETECTED
+  2 round(s): predicted |c| = 2^-24.0, measured c = +0.000010 (2^-16.7), noise 2^-14.0 with 2^28 samples -> not detectable (as predicted if 2^pred < 5*noise)
+  3 round(s): predicted |c| = 2^-57.2, measured c = -0.000062 (2^-14.0), noise 2^-14.0 with 2^28 samples -> not detectable (as predicted if 2^pred < 5*noise)
+
+== 6. Rounds reachable by linear cryptanalysis ==
+best-trail cost per added round (last 3): 44.0 bits
+an attack needs about 1/c^2 known plaintexts; the whole codebook is 2^128, so |c| must be >= 2^-64
+best trails stay above 2^-64 for 3 round(s) -> linear security margin 13 of 16 rounds
+(trails found by search are a lower bound on the best correlation; linear hulls can add up several trails)

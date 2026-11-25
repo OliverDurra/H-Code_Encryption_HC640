@@ -22,9 +22,9 @@ Margin: 13 of 16 rounds.
 
 ## Fixes (cipher v2, message format v5)
 
-1. **WordMix:** new rotation constants found by search, applied in 2 passes. The branch number went from 2 to **12**.
-   That's exhaustive for all 1–2 active-byte inputs, with no lower value in 4M sampled 3–4 byte inputs.
-   AES MixColumns is 5 per column. A regression test now enforces ≥ 12 for 1-byte inputs.
+1. **WordMix:** new rotation constants found by search, applied in 2 passes. The branch number went from 2 to **8**
+   (proven in round 3 below; round 2 reported "≤ 12" from forward-only checks, which was wrong).
+   AES MixColumns is 5 per column. A regression test enforces ≥ 12 active bytes for every 1-byte input.
 2. **Key schedule:** a 256-bit Feistel network whose round function is two key-less HC640 rounds plus a constant.
 
 Speed is unchanged (~15 MB/s CTR), and the constant-time timing test still passes.
@@ -33,7 +33,7 @@ Speed is unchanged (~15 MB/s CTR), and the constant-time timing test still passe
 
 | Test | v0.1 | v2 |
 |---|---|---|
-| Linear layer branch number | 2 | ≤ 12 (none lower found) |
+| Linear layer branch number | 2 | 8 (proven in round 3) |
 | Rounds to full diffusion | 5 | **2** |
 | Differential | 3 rounds | **1** |
 | Integral | 3 rounds | **2** |
@@ -44,22 +44,63 @@ Speed is unchanged (~15 MB/s CTR), and the constant-time timing test still passe
 **Margin: 14 of 16 rounds (88%).** For comparison, the best attacks on AES-256 reach
 about 9 of its 14 rounds (a 36% margin).
 
+## Round 3: linear cryptanalysis with multi-bit masks (raw output: `linear-cryptanalysis-raw.txt`)
+
+Run: `cargo run --release --example linear` (about 2.5 minutes on 4 cores).
+
+Method: the linear layer is built as a 128×128 GF(2) matrix, and masks are pushed through it exactly
+(verified on 1,000 random mask/input pairs). The S-box's full linear approximation table is used.
+Beam search looks for the best trails over 1–6 rounds. It starts from low-weight plaintext masks
+and also works middle-out from low-weight round-2 masks.
+
+**Proven results** (exhaustive over every mask/difference with ≤ 3 active bytes, in both directions.
+Any pair with in + out ≤ 7 has one side ≤ 3, so nothing below 8 can hide):
+
+| Property | Value |
+|---|---|
+| Linear branch number | **8 exactly** |
+| Differential branch number | **8 exactly** (corrects round 2's "≤ 12") |
+| Best 2-round linear trail | **2^-24**: 8 active S-boxes × 2^-3, the proven optimum |
+| Any single linear trail, 6+ rounds | \|c\| < 2^-64 (≥ 24 active S-boxes) |
+| Any single differential trail, 6+ rounds | p < 2^-128 (≥ 24 active S-boxes × 2^-6) |
+
+**Best trails found:**
+
+| Rounds | Best \|correlation\| | Active S-boxes | Known plaintexts needed (~1/c²) |
+|---|---|---|---|
+| 1 | 2^-3 | 1 | 2^6. Measured: 0.125026, exactly as predicted |
+| 2 | 2^-24 | 8 | 2^48 |
+| 3 | 2^-57.2 | 19 | 2^114. Theoretical only, but inside the 2^128 codebook |
+| 4 | 2^-102 | 34 | 2^204, impossible |
+| 5 | 2^-147 | 49 | impossible |
+| 6 | 2^-189 | 63 | impossible |
+
+The 2- and 3-round trails can't be checked empirically. Measuring a correlation of 2^-24 takes about
+2^50 encryptions; this machine does about 2^20 per second.
+
+**Verdict:** linear cryptanalysis reaches **3 of 16 rounds** in theory. Real attacks usually add
+1–3 rounds by guessing round-key bytes, so call it ~5–6. That still leaves a margin of about 10 rounds.
+Each added round costs an attacker ~44 bits of correlation.
+
+**Overall margin after round 3:** best known distinguisher = 3 rounds (linear) → **13 of 16 (81%)**.
+
 ## What this does NOT prove
 
+- **Linear hulls:** many trails with the same in/out masks can add up to a correlation above the
+  single-trail bound. Wide-trail bounds cover single trails only, the same as for AES.
+- **Beam search is heuristic.** The trails found for 3+ rounds are the best *found*, not proven optimal;
+  better ones may exist. The 6-round single-trail bound *is* proven.
 - **These are generic tests.** Professional cryptanalysis builds trails specifically for this design
   (MILP/SAT searches for differential and linear trails, impossible differentials, boomerangs,
   meet-in-the-middle on the key schedule, algebraic attacks). None of that has been done.
-- **The linear test is weak.** It only checks single-bit input/output masks, which an 8-bit S-box
-  hides well. It found nothing even at 1 round, so it tells you little. The proper version uses
-  multi-bit masks along the S-box's best approximations.
-- **The branch number of 12 is an upper bound.** It's exhaustive only for 1–2 active bytes. A
-  proven wide-trail bound would need a full trail search.
+- **The round 2 linear test was weak** (single-bit masks only). Round 3 replaces it.
 - **Unknown attacks aren't tested.** Passing every test here means no *known generic* attack works. It
   does not make HC640 secure. Treat it as a learning cipher.
 
 ## Next steps
 
-1. Linear test with multi-bit masks built from the S-box's linear approximation table.
-2. MILP active-S-box bound over 2–4 rounds (would replace the "≤ 12" with a proven number).
+1. ~~Linear test with multi-bit masks.~~ Done (round 3).
+2. MILP/SAT search for the exact minimum active S-boxes over 3–5 rounds, which would tighten the
+   proven 6-round bound to fewer rounds.
 3. Impossible-differential and boomerang search on 3–5 rounds.
 4. Publish the spec and invite others to break it. That's the test that counts.

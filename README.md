@@ -10,7 +10,7 @@
 | Block cipher | 16-round substitution-permutation network, 128-bit block, 256-bit key |
 | S-box | GF(2^8) inverse + affine map, constant `0xC5`; computed bitsliced (no tables), 8 blocks at a time |
 | Permutation | byte `i` ← byte `5i mod 16` (each word gets one byte from every word) |
-| Mix | invertible rotate-XOR across four 32-bit words, 2 passes (byte branch number ≤ 12) |
+| Mix | invertible rotate-XOR across four 32-bit words, 2 passes (byte branch number 8, proven) |
 | Key schedule | 256-bit Feistel; round function = 2 key-less HC640 rounds + constant |
 | Mode | CTR: 96-bit random nonce + 32-bit counter |
 | Tamper detection | Encrypt-then-MAC, HMAC-SHA256 (32-byte tag), checked before decrypting |
@@ -71,4 +71,5 @@ $B fingerprint alice.pub     # compare with Alice in person / by phone before tr
   guarantee, and that test is not proof; re-check on each platform you care about.
 - Speed: ~15 MB/s CTR (was ~80 MB/s with lookup tables). That's the usual cost of software constant-time.
 - Cryptanalysis round 1 found two flaws (weak mixing layer, weak key schedule); both are fixed. Current
-  margin: best generic attack reaches 2 of 16 rounds. See [docs/CRYPTANALYSIS.md](docs/CRYPTANALYSIS.md).
+  margin: best attack found reaches 3 of 16 rounds (a theoretical linear distinguisher), and single
+  trails over 6+ rounds are provably out of reach. See [docs/CRYPTANALYSIS.md](docs/CRYPTANALYSIS.md).

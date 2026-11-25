@@ -156,7 +156,8 @@ fn linear_report() {
     });
     let b2 = r.into_iter().min_by_key(|x| x.0).unwrap();
     println!("min active bytes in+out, 2 active input bytes: {} (from {})", b2.0, b2.1);
-    println!("byte branch number <= {}   (AES MixColumns = 5, maximum possible for 16 bytes = 17)", best.0.min(b2.0));
+    println!("byte branch number <= {} from forward 1-2 byte inputs (AES MixColumns = 5, max for 16 bytes = 17)", best.0.min(b2.0));
+    println!("  exact value (both directions, <= 3 bytes, proven): 8. See `--example linear`.");
 }
 
 // ---------- 3. Diffusion ----------

@@ -168,9 +168,10 @@ fn unwords(w: [u32; 4], s: &mut [u8; 16]) {
     }
 }
 
-/// WordMix rotation constants, chosen by search (cryptanalysis, round 1) to maximize the
-/// byte branch number of BytePermute+WordMix: 12 for all 1-2 active-byte inputs (exhaustive),
-/// no lower value found in 4M sampled 3-4 byte inputs. The v0.1 constants gave 2.
+/// WordMix rotation constants, chosen by search (cryptanalysis, round 1) to raise the byte
+/// branch number of BytePermute+WordMix. Proven (examples/linear.rs, exhaustive over <= 3
+/// active bytes in both directions): differential and linear branch number = 8 exactly.
+/// The v0.1 constants gave 2.
 const MIX_ROT: [u32; 8] = [26, 23, 30, 27, 19, 7, 6, 22];
 const MIX_PASSES: usize = 2;
 
