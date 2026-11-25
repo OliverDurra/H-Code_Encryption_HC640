@@ -10,8 +10,8 @@
 | Block cipher | 16-round substitution-permutation network, 128-bit block, 256-bit key |
 | S-box | GF(2^8) inverse + affine map, constant `0xC5`; computed bitsliced (no tables), 8 blocks at a time |
 | Permutation | byte `i` ← byte `5i mod 16` (each word gets one byte from every word) |
-| Mix | invertible rotate-XOR across four 32-bit words |
-| Key schedule | chained, S-box-nonlinear update of 8 key words per round |
+| Mix | invertible rotate-XOR across four 32-bit words, 2 passes (byte branch number ≤ 12) |
+| Key schedule | 256-bit Feistel; round function = 2 key-less HC640 rounds + constant |
 | Mode | CTR: 96-bit random nonce + 32-bit counter |
 | Tamper detection | Encrypt-then-MAC, HMAC-SHA256 (32-byte tag), checked before decrypting |
 | Password keys | Argon2id, 64 MiB, 3 passes, random 16-byte salt; params stored in the message |
@@ -70,4 +70,5 @@ $B fingerprint alice.pub     # compare with Alice in person / by phone before tr
   dudect-style timing test (`cargo run --release --example bench`). The Rust compiler gives no formal
   guarantee, and that test is not proof; re-check on each platform you care about.
 - Speed: ~15 MB/s CTR (was ~80 MB/s with lookup tables). That's the usual cost of software constant-time.
-- Formal testing (avalanche, NIST STS, differential/linear on reduced rounds) is still to do.
+- Cryptanalysis round 1 found two flaws (weak mixing layer, weak key schedule); both are fixed. Current
+  margin: best generic attack reaches 2 of 16 rounds. See [docs/CRYPTANALYSIS.md](docs/CRYPTANALYSIS.md).

@@ -1,6 +1,6 @@
 //! HC640 message container and renderers.
 //!
-//! Binary (v4):
+//! Binary (v5):
 //!   version (1) || kdf (1) || [kdf params] || nonce (12) || ciphertext || tag (32)
 //!
 //! Plaintext inside the ciphertext:
@@ -37,7 +37,7 @@ use sha2::Sha256;
 type HmacSha256 = Hmac<Sha256>;
 
 pub const MAGIC: &str = "HC640:";
-pub const VERSION: u8 = 4;
+pub const VERSION: u8 = 5; // v5: cipher v2 (cryptanalysis fixes)
 pub const TAG: usize = 32;
 pub const SALT: usize = 16;
 

@@ -168,22 +168,34 @@ fn unwords(w: [u32; 4], s: &mut [u8; 16]) {
     }
 }
 
+/// WordMix rotation constants, chosen by search (cryptanalysis, round 1) to maximize the
+/// byte branch number of BytePermute+WordMix: 12 for all 1-2 active-byte inputs (exhaustive),
+/// no lower value found in 4M sampled 3-4 byte inputs. The v0.1 constants gave 2.
+const MIX_ROT: [u32; 8] = [26, 23, 30, 27, 19, 7, 6, 22];
+const MIX_PASSES: usize = 2;
+
 /// Invertible linear word mix (each step XORs a word with rotations of *other* words).
 fn mix(s: &mut [u8; 16]) {
+    let r = MIX_ROT;
     let mut w = words(s);
-    w[0] ^= w[1].rotate_left(7) ^ w[3].rotate_left(19);
-    w[1] ^= w[2].rotate_left(3) ^ w[0].rotate_left(23);
-    w[2] ^= w[3].rotate_left(11) ^ w[1].rotate_left(29);
-    w[3] ^= w[0].rotate_left(17) ^ w[2].rotate_left(5);
+    for _ in 0..MIX_PASSES {
+        w[0] ^= w[1].rotate_left(r[0]) ^ w[3].rotate_left(r[1]);
+        w[1] ^= w[2].rotate_left(r[2]) ^ w[0].rotate_left(r[3]);
+        w[2] ^= w[3].rotate_left(r[4]) ^ w[1].rotate_left(r[5]);
+        w[3] ^= w[0].rotate_left(r[6]) ^ w[2].rotate_left(r[7]);
+    }
     unwords(w, s);
 }
 
 fn inv_mix(s: &mut [u8; 16]) {
+    let r = MIX_ROT;
     let mut w = words(s);
-    w[3] ^= w[0].rotate_left(17) ^ w[2].rotate_left(5);
-    w[2] ^= w[3].rotate_left(11) ^ w[1].rotate_left(29);
-    w[1] ^= w[2].rotate_left(3) ^ w[0].rotate_left(23);
-    w[0] ^= w[1].rotate_left(7) ^ w[3].rotate_left(19);
+    for _ in 0..MIX_PASSES {
+        w[3] ^= w[0].rotate_left(r[6]) ^ w[2].rotate_left(r[7]);
+        w[2] ^= w[3].rotate_left(r[4]) ^ w[1].rotate_left(r[5]);
+        w[1] ^= w[2].rotate_left(r[2]) ^ w[0].rotate_left(r[3]);
+        w[0] ^= w[1].rotate_left(r[0]) ^ w[3].rotate_left(r[1]);
+    }
     unwords(w, s);
 }
 
@@ -201,41 +213,47 @@ fn inv_permute(s: &mut [u8; 16]) {
     }
 }
 
-fn sub_word(w: u32) -> u32 {
-    let mut s = [0u8; 16];
-    s[..4].copy_from_slice(&w.to_le_bytes());
-    sub_bytes(&mut s);
-    u32::from_le_bytes(s[..4].try_into().unwrap())
-}
-
 pub struct Hc640 {
     rk: [[u8; BLOCK]; ROUNDS + 1],
 }
 
 impl Hc640 {
+    /// Key schedule: a 256-bit Feistel network whose round function F is two key-less
+    /// HC640 rounds (SubBytes, BytePermute, WordMix) plus a per-round constant:
+    ///   (A, B) <- (B ^ F(F(A ^ RC_r)), A);  rk[r] = A
+    /// Replaces the v0.1 XOR-chain schedule, whose round keys only ever reached ~39%
+    /// change from a 1-bit key flip (cryptanalysis, round 1).
     pub fn new(key: &[u8; KEY]) -> Self {
-        let mut k: [u32; 8] =
-            core::array::from_fn(|i| u32::from_le_bytes(key[4 * i..4 * i + 4].try_into().unwrap()));
+        let mut a: [u8; BLOCK] = key[..16].try_into().unwrap();
+        let mut b: [u8; BLOCK] = key[16..].try_into().unwrap();
         let mut rk = [[0u8; BLOCK]; ROUNDS + 1];
         for (r, out) in rk.iter_mut().enumerate() {
-            // Nonlinear chained update of all 8 key words each round.
-            let mut t = sub_word(k[7].rotate_left(8))
-                ^ 0x9E37_79B9u32.wrapping_mul(r as u32 + 1);
-            for (i, kw) in k.iter_mut().enumerate() {
-                if i == 4 {
-                    t = sub_word(t);
-                }
-                *kw ^= t;
-                t = *kw;
+            let rc = 0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C834u128.wrapping_mul(r as u128 + 1);
+            let mut t = a;
+            xor(&mut t, &rc.to_le_bytes());
+            for _ in 0..2 {
+                sub_bytes(&mut t);
+                permute(&mut t);
+                mix(&mut t);
             }
-            unwords([k[0], k[1], k[2], k[3]], out);
+            xor(&mut t, &b);
+            b = a;
+            a = t;
+            *out = a;
         }
         Hc640 { rk }
     }
 
     /// Encrypts 8 independent blocks at once (the fast path; CTR uses this).
     pub fn encrypt_blocks(&self, blocks: &mut [[u8; BLOCK]; BATCH]) {
-        for r in 0..ROUNDS {
+        self.encrypt_blocks_reduced(blocks, ROUNDS);
+    }
+
+    /// Reduced-round encryption, for cryptanalysis only (`rounds` rounds + whitening key).
+    #[doc(hidden)]
+    pub fn encrypt_blocks_reduced(&self, blocks: &mut [[u8; BLOCK]; BATCH], rounds: usize) {
+        assert!(rounds <= ROUNDS);
+        for r in 0..rounds {
             blocks.iter_mut().for_each(|b| xor(b, &self.rk[r]));
             sub_bytes_batch(blocks);
             for b in blocks.iter_mut() {
@@ -243,7 +261,28 @@ impl Hc640 {
                 mix(b);
             }
         }
-        blocks.iter_mut().for_each(|b| xor(b, &self.rk[ROUNDS]));
+        blocks.iter_mut().for_each(|b| xor(b, &self.rk[rounds]));
+    }
+
+    /// Round keys, for cryptanalysis only.
+    #[doc(hidden)]
+    pub fn round_keys(&self) -> &[[u8; BLOCK]; ROUNDS + 1] {
+        &self.rk
+    }
+
+    /// The round's linear layer (BytePermute then WordMix), for cryptanalysis only.
+    #[doc(hidden)]
+    pub fn linear_layer(b: &mut [u8; BLOCK]) {
+        permute(b);
+        mix(b);
+    }
+
+    /// The S-box applied to one byte, for cryptanalysis only.
+    #[doc(hidden)]
+    pub fn sbox(x: u8) -> u8 {
+        let mut s = [x; 16];
+        sub_bytes(&mut s);
+        s[0]
     }
 
     pub fn decrypt_blocks(&self, blocks: &mut [[u8; BLOCK]; BATCH]) {
@@ -337,7 +376,22 @@ mod tests {
         assert_eq!(batch, orig);
     }
 
-    /// Ciphertext must be identical to the original table-based v0.1 cipher.
+    /// Regression guard for the v0.1 flaw (branch number 2): every 1-active-byte input must
+    /// give at least 12 active bytes in+out of the linear layer.
+    #[test]
+    fn linear_layer_branch_number() {
+        for i in 0..16 {
+            for v in 1..=255u8 {
+                let mut x = [0u8; 16];
+                x[i] = v;
+                Hc640::linear_layer(&mut x);
+                let active = 1 + x.iter().filter(|&&b| b != 0).count();
+                assert!(active >= 12, "byte {i} = {v:#04x} gives only {active} active bytes");
+            }
+        }
+    }
+
+    /// Fixed known-answer vector for HC640 v2 (round-2 fixes: new WordMix, Feistel key schedule).
     #[test]
     fn known_answer() {
         let key: [u8; 32] = core::array::from_fn(|i| i as u8);
@@ -347,7 +401,7 @@ mod tests {
             c.encrypt_block(&mut b);
         }
         let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
-        assert_eq!(hex, "8506ef9a4c45e461ba690ca80e03a824");
+        assert_eq!(hex, "c7393d2ec18d0cc822f32cd761067f9f");
     }
 
     #[test]
