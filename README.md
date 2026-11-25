@@ -45,18 +45,19 @@ and it uses XChaCha20 inside.
 | Checks you have the right person's key | no | spoken fingerprints, challenge/countersign |
 | Duress signal, forward secrecy | no | yes |
 | Several recipients, large files, passwords | no | yes |
-| Speed | ~1 GB/s | ~13 MB/s (HC640's cipher is the bottleneck) |
+| Speed | ~1 GB/s | ~55 MB/s (HC640's cipher is the bottleneck) |
 | Track record | 15+ years; WireGuard, TLS, Signal | new; not yet audited |
 
 ### Assurance so far
 
-- **Cryptanalysis of HC640's cipher:** found and fixed two design flaws. The best generic attack
-  reaches 3 of 16 rounds. A SAT solver proves every 3-round trail has ≥ 12 active S-boxes (≥ 13 for linear), every 4-round trail ≥ 17, and every 5-round differential trail ≥ 21
-  ([docs/CRYPTANALYSIS.md](docs/CRYPTANALYSIS.md), [proof/](proof/)).
+- **Cryptanalysis of HC640's cipher:** found and fixed two design flaws, then redesigned it (v3) for
+  speed with a wide-trail linear layer. The best generic attack reaches 3 of 16 rounds. A SAT solver
+  proves every 4-round trail has exactly ≥ 25 active S-boxes, so single-trail attacks are out of reach
+  after 4 of the 16 rounds ([docs/CRYPTANALYSIS.md](docs/CRYPTANALYSIS.md), [proof/](proof/)).
 - **Test vectors:** 2,044 Wycheproof cases plus RFC/FIPS vectors for every standard primitive.
 - **Fuzzing:** 11 libFuzzer targets over every parser of untrusted input; found and fixed two bugs.
 - **Constant-time:** HC640's cipher has no lookup tables, checked with a timing-leak test.
-- **Not done yet:** independent audit, and closing HC640's speed gap (needs a cipher redesign).
+- **Not done yet:** independent audit. HC640 v3 is 4× faster than v2 but still ~20× slower than ChaCha20.
 
 ## Quick start
 
@@ -78,8 +79,9 @@ A one-page summary is in [docs/OVERVIEW.md](docs/OVERVIEW.md). The sections belo
 | Layer | Choice |
 |---|---|
 | Block cipher | HC640: 16-round SPN, 128-bit block, 256-bit key |
-| S-box | GF(2^8) inverse + affine map, constant `0xC5`; computed bitsliced (no tables), 8 blocks at a time |
-| Linear layer | byte permutation `i ← 5i mod 16`, then rotate-XOR word mix × 2 (branch number 8, proven) |
+| S-box | GF(2^8) inverse + affine map, constant `0xC5`; computed bitsliced via the tower field GF((2^4)^2) (no tables), 8 blocks at a time |
+| Linear layer (v3) | byte permutation `i ← 5i mod 16`, then MixColumns: the MDS matrix circ(2,3,1,1) per 4-byte column. Wide-trail: branch number 5, ≥ 25 active S-boxes per 4 rounds (both proven) |
+| Implementation | the whole cipher runs on the bitsliced state; blocks are transposed once per encryption |
 | Key schedule | 256-bit Feistel; round function = 2 key-less HC640 rounds + constant |
 | AEAD | **XHC640-Poly1305**: 24-byte random-safe nonce, 16-byte tag, associated data. Spec: [docs/SPEC.md](docs/SPEC.md) |
 | Suites | `cascade` (default): XChaCha20-Poly1305 then XHC640-Poly1305, keys from HMAC-SHA256(master, label), both tags must verify. `hc640`: XHC640-Poly1305 only. The suite byte is authenticated, so it can't be downgraded. |
@@ -268,7 +270,7 @@ hc640 decrypt --identity bob.sec --from alice.pub --out video.mp4 < video.hc640
 
 `--style binary` writes a chunked stream: 64 KiB chunks, each sealed with the chosen suite (cascade by
 default), and constant memory at any size. Measured: a 1 GiB file round-tripped with a matching SHA-256 at
-**14.6 MiB peak memory**, about 13 MB/s each way (HC640's speed). Overhead is 32 bytes per 64 KiB (0.05%).
+**14.6 MiB peak memory**. With cipher v3, a 256 MiB stream runs at about 50 MB/s each way. Overhead is 32 bytes per 64 KiB (0.05%).
 
 | Attack | Why it fails |
 |---|---|
@@ -291,10 +293,12 @@ Measured on this machine (`cargo run --release --example bench`):
 
 | Message | XHC640-Poly1305 | XChaCha20-Poly1305 | Gap |
 |---|---|---|---|
-| 64 B | 1.2 MB/s | 36 MB/s | 30× |
-| 1 KiB | 9.3 MB/s | 436 MB/s | 47× |
-| 64 KiB | 15.6 MB/s | 1,278 MB/s | 82× |
-| 16 MiB | 15.5 MB/s | 1,121 MB/s | 72× |
+| 64 B | 3.1 MB/s | 35 MB/s | 11× |
+| 1 KiB | 30 MB/s | 431 MB/s | 14× |
+| 64 KiB | 61 MB/s | 1,231 MB/s | 20× |
+| 16 MiB | 55 MB/s | 1,065 MB/s | 19× |
+
+(Cipher v3. v2 was 15.6 MB/s at 64 KiB, 82× slower than XChaCha20.)
 
 | | XHC640-Poly1305 | XChaCha20-Poly1305 |
 |---|---|---|
@@ -302,14 +306,15 @@ Measured on this machine (`cargo run --release --example bench`):
 | Random nonces safe | yes | yes |
 | Constant-time in software | yes (bitsliced) | yes (add-rotate-XOR) |
 | Quantum resistance (Grover) | ~128-bit | ~128-bit |
-| Speed | **30–80× slower** | baseline |
+| Speed | **11–20× slower** (v3) | baseline |
 | Public cryptanalysis | 3 rounds in our own tests (of 16) | 7 rounds of 20 in the best published attacks, after 15+ years |
 | Standards | none | IETF draft, RFC 8439 base, used by WireGuard, TLS, age |
 
 **What it would take to actually replace XChaCha20-Poly1305:**
-1. **Speed.** The bitsliced S-box and the per-message key schedule are the costs.
-   ChaCha has neither. Closing a 30–80× gap probably needs a redesign (an ARX round, or an
-   S-box built for bitslicing), not tuning.
+1. **Speed.** v3 removed the per-round transposes and shrank the S-box circuit (4× faster). What's
+   left is structural: an 8-bit S-box SPN in portable code tops out around 50–200 MB/s, and small
+   messages pay for two key schedules. Matching ChaCha would take an add-rotate-XOR design, which is a
+   different cipher. SIMD (AVX2) could still roughly double v3.
 2. **Independent cryptanalysis**, published and lasting years.
 3. **Standardization.**
 
@@ -333,8 +338,9 @@ Measured on this machine (`cargo run --release --example bench`):
 - **Constant-time:** by construction, checked with a dudect-style timing test. That test is not proof;
   re-check on each platform.
 - **Cryptanalysis:** round 1 found two flaws (weak mixing layer, weak key schedule); both are fixed.
-  The best attack found reaches 3 of 16 rounds. Every 3-round trail is proven (by SAT solver) to have
-  ≥ 12 active S-boxes, and single trails over 6+ rounds are provably out of reach.
+  Cipher v3 (speed redesign) uses a wide-trail MixColumns layer. The best generic attack reaches
+  3 of 16 rounds (v3 has AES's 3-round integral property). Every 4-round trail is proven by SAT solver
+  to have ≥ 25 active S-boxes, so single trails are out of reach after 4 rounds.
   See [docs/CRYPTANALYSIS.md](docs/CRYPTANALYSIS.md).
 
 ## Fuzzing
@@ -373,4 +379,5 @@ X25519 key used to load, and only failed at encryption time. Sources and SHA-256
 - No hardware key storage (DataLock has PKCS#11; TPM is a design target there too).
 - Memory wiping is best effort: copies the compiler or OS makes (swap, registers) aren't covered.
 - No independent security audit yet.
-- HC640's cipher is 30–80× slower than ChaCha20; closing that needs a redesign, not tuning.
+- HC640's cipher (v3) is 11–20× slower than ChaCha20. Matching it would need a different kind of cipher.
+- Cipher v3 can't open files made with v2 (messages, streams, protected keys, pairing records).

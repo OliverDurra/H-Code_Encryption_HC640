@@ -23,9 +23,10 @@ and protections most tools leave out.
 
 - **Default mode:** at least as strong as XChaCha20-Poly1305 plus ML-KEM-1024. That's about 256-bit
   classical and 128-bit post-quantum security for the content, and NIST category 5 for key exchange.
-- **HC640's own cipher:** our cryptanalysis found and fixed two flaws. The best generic attack reaches
-  3 of 16 rounds, and SAT proofs show every 4-round trail has ≥ 17 active S-boxes and every 5-round differential trail ≥ 21. It hasn't been
-  attacked by anyone outside the project yet. That's why the default mode doesn't depend on it.
+- **HC640's own cipher (v3):** our cryptanalysis found and fixed two flaws, then a speed redesign
+  moved it to a wide-trail structure. The best generic attack reaches 3 of 16 rounds. SAT proofs show
+  every 4-round trail has ≥ 25 active S-boxes, so single-trail attacks are out of reach after 4 rounds.
+  It hasn't been attacked by anyone outside the project yet. That's why the default mode doesn't depend on it.
 
 ## Evidence
 
@@ -37,12 +38,12 @@ and protections most tools leave out.
 ## Honest limits
 
 - Not yet independently audited.
-- HC640's cipher is 30–80× slower than ChaCha20. A redesign is planned.
+- HC640's cipher is about 20× slower than ChaCha20 (it was 80× before the v3 redesign).
 - Forward secrecy covers a window of about two weeks, not each message. It protects the past, not the future.
 - Like all encryption, it can't protect a device that's already compromised.
 
 ## Roadmap
 
-1. Finish the SAT proofs (target: single-trail security proven at 5 rounds).
-2. Redesign HC640's round function for speed.
+1. ~~SAT proofs~~ Done: single-trail security proven at 4 rounds (v3).
+2. ~~Speed redesign~~ v3 is 4× faster. Next: a SIMD (AVX2) implementation.
 3. Independent audit and public cryptanalysis.

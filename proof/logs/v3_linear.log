@@ -1,0 +1,21 @@
+linear       2 rounds: K=  5 SAT (0.0s)   -> minimum = 5 (relaxed). Active pattern per round: .............x.. ........xxxx....
+linear       3 rounds: K=  6 UNSAT (0.1s) -> PROVEN >= 7 active S-boxes
+linear       3 rounds: K=  7 UNSAT (0.1s) -> PROVEN >= 8 active S-boxes
+linear       3 rounds: K=  8 UNSAT (0.1s) -> PROVEN >= 9 active S-boxes
+linear       3 rounds: K=  9 SAT (0.0s)   -> minimum = 9 (relaxed). Active pattern per round: .x....x....xx... ..............x. ....xxxx........
+linear       4 rounds: K= 10 UNSAT (0.2s) -> PROVEN >= 11 active S-boxes
+linear       4 rounds: K= 11 UNSAT (0.2s) -> PROVEN >= 12 active S-boxes
+linear       4 rounds: K= 12 UNSAT (0.2s) -> PROVEN >= 13 active S-boxes
+linear       4 rounds: K= 13 UNSAT (0.3s) -> PROVEN >= 14 active S-boxes
+linear       4 rounds: K= 14 UNSAT (0.4s) -> PROVEN >= 15 active S-boxes
+linear       4 rounds: K= 15 UNSAT (0.5s) -> PROVEN >= 16 active S-boxes
+linear       4 rounds: K= 16 UNSAT (0.6s) -> PROVEN >= 17 active S-boxes
+linear       4 rounds: K= 17 UNSAT (0.8s) -> PROVEN >= 18 active S-boxes
+linear       4 rounds: K= 18 UNSAT (0.9s) -> PROVEN >= 19 active S-boxes
+linear       4 rounds: K= 19 UNSAT (1.4s) -> PROVEN >= 20 active S-boxes
+linear       4 rounds: K= 20 UNSAT (1.5s) -> PROVEN >= 21 active S-boxes
+linear       4 rounds: K= 21 UNSAT (2.1s) -> PROVEN >= 22 active S-boxes
+linear       4 rounds: K= 22 UNSAT (2.3s) -> PROVEN >= 23 active S-boxes
+linear       4 rounds: K= 23 UNSAT (2.6s) -> PROVEN >= 24 active S-boxes
+linear       4 rounds: K= 24 UNSAT (4.8s) -> PROVEN >= 25 active S-boxes
+linear       4 rounds: K= 25 SAT (0.0s)   -> minimum = 25 (relaxed). Active pattern per round: xxxxxxx.x...xxxx xx...xx...xxx..x x..............x .xxx............

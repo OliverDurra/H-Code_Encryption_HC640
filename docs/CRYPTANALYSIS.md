@@ -1,5 +1,7 @@
 # HC640 cryptanalysis log
 
+> The current cipher is **v3** (round 5 below). Rounds 1–4 analysed v1/v2 and are kept as history.
+
 Run it yourself: `cargo run --release --example cryptanalysis` (about 5 minutes on 4 cores).
 
 The suite attacks **reduced-round** versions of the cipher and reports how many rounds each attack
@@ -112,6 +114,48 @@ What these give for single trails (differential ≤ 2^-6 per active S-box, linea
 and linear trails below 2^-64. The next steps are the 5-round queries at K = 21, where UNSAT would prove
 ≥ 22 and move the single-trail proof from 6 rounds to 5.
 
+## Round 5: cipher v3 (speed redesign)
+
+Profiling v2 showed half of every round was spent transposing between byte layout and bitsliced
+layout, because v2's word-rotation mix needed bytes and the S-box needed bit-planes. v3 makes every
+layer bitsliced-native:
+
+- **Linear layer:** the same byte permutation `i ← 5i mod 16`, then **MixColumns**, the MDS matrix
+  circ(2,3,1,1) over GF(2^8)/0x11B per 4-byte column. MDS is checked via all square minors; the matrix
+  has order 4, so the inverse is M³ (tested). The permutation sends every column's 4 bytes to 4 different
+  columns in both directions, the condition for the wide-trail four-round bound.
+- **S-box:** the same function (unchanged KAT), computed via the tower field GF((2^4)^2): 5 GF(16)
+  multiplies instead of 4 GF(256) ones. The basis change is derived and checked exhaustively in `proof/tower.py`.
+- **Result:** 15.6 → 61 MB/s (XHC640-Poly1305, 64 KiB messages).
+
+**v3 results** (raw: `cryptanalysis-v3-raw.txt`, `linear-cryptanalysis-v3-raw.txt`, `../proof/logs/v3_*.log`):
+
+| | v2 | v3 |
+|---|---|---|
+| Branch number (2 rounds, proven exhaustively) | 8 | **5** (MDS, per column) |
+| Minimum active S-boxes, 3 rounds (SAT, exact) | ≥ 12 / ≥ 13 | **9** |
+| Minimum active S-boxes, 4 rounds (SAT, exact) | ≥ 17 | **25** |
+| Single-trail security (differential < 2^-128, linear < 2^-64) proven from | 6 rounds | **4 rounds** |
+| Rounds to full diffusion | 2 | 2 |
+| Differential distinguisher | 1 round | 2 rounds |
+| Integral (zero-sum) distinguisher | 2 rounds | **3 rounds** |
+| Best linear trail found | 3 rounds | 3 rounds |
+| Related-key distinguisher | 0 rounds | 1 round (z = 5.6, borderline) |
+| Best distinguisher overall | 3 of 16 | **3 of 16** (margin 13 rounds) |
+
+The SAT results match the AES wide-trail theory exactly (5, 9, 25 for 2, 3, 4 rounds). Each is a proven
+minimum: UNSAT one below, and a witness trail at the value.
+
+**Trade-offs to be clear about:**
+- **Integral attacks.** v3 inherits AES's 3-round integral (square) property. On AES that becomes a
+  6–7-round attack once round-key bytes are guessed. HC640 has 16 rounds (AES-256 has 14), so the margin
+  is wide, but this is a known attack path v2 didn't have.
+- **Closer to AES.** v3 is structurally close to Rijndael. It has its own S-box constant, key schedule,
+  byte permutation and round count, but the same family. That makes it easier to analyse and trust,
+  and less "original". Originality isn't a security property.
+- **Weaker over 2 rounds, stronger over 4.** v3's branch number is lower (5 vs 8), but its 4-round
+  bound is higher (25 vs 17). 4-round blocks are what matter for the overall bound.
+
 ## What this does NOT prove
 
 - **Linear hulls:** many trails with the same in/out masks can add up to a correlation above the
@@ -128,7 +172,6 @@ and linear trails below 2^-64. The next steps are the 5-round queries at K = 21,
 ## Next steps
 
 1. ~~Linear test with multi-bit masks.~~ Done (round 3).
-2. SAT bounds: 3 rounds ≥ 12 proven (round 4). Continue to the exact 3-round minimum, then 4–5 rounds,
-   to bring the 6-round single-trail proof down to 5.
+2. ~~SAT bounds~~ Done for v3: exact minima 5 / 9 / 25 for 2 / 3 / 4 rounds (round 5).
 3. Impossible-differential and boomerang search on 3–5 rounds.
 4. Publish the spec and invite others to break it. That's the test that counts.

@@ -13,6 +13,18 @@ python3 proof/sat_bounds.py --kind both --rounds 2 3 4 --threads 2
 
 `layers.json` is exported from the real cipher code and checked against it on a test input.
 
+## Results (HC640 v3)
+
+| Rounds | Minimum active S-boxes (differential and linear) |
+|---|---|
+| 2 | 5 |
+| 3 | 9 |
+| 4 | 25 |
+
+Exact for the relaxed model: UNSAT at one below (a proof), SAT at the value (a witness). Logs are in
+`logs/v3_*.log`. v2's results (≥ 12 / 17 / 21 for 3 / 4 / 5 rounds) are in `v2/`; run them with
+`HC640_LAYERS=proof/v2/layers.json python3 proof/sat_bounds.py --lemma 2=8 ...`.
+
 ## Model
 
 Bit-exact, with a relaxed S-box:

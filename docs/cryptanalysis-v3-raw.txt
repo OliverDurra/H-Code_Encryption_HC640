@@ -1,0 +1,68 @@
+HC640 cryptanalysis — 16 rounds, 4 threads
+
+== 1. S-box ==
+differential uniformity : 4    (best possible for 8-bit: 2-4; AES = 4)  max diff prob 2^-6
+nonlinearity            : 112  (AES = 112)  max linear bias 2^-4
+algebraic degree        : 7    (max for a permutation = 7)
+fixed points S(x)=x     : 0    opposite S(x)=~x : 1  (AES: 0 and 0)
+
+== 2. Linear layer (BytePermute + WordMix) ==
+min active bytes in+out, 1 active input byte : 5 (from byte 0 = 0x01)
+min active bytes in+out, 2 active input bytes: 5 (from bytes 0,5 = 0x01,0x01)
+byte branch number <= 5 from forward 1-2 byte inputs (AES MixColumns = 5, max for 16 bytes = 17)
+  exact value (both directions, <= 3 bytes, proven): 8. See `--example linear`.
+
+== 3. Diffusion / avalanche per round ==
+rounds | output bits each input bit reaches (min/128) | worst SAC bias | verdict
+   1   |  32                                            | 0.5000         | incomplete / BROKEN
+   2   | 128                                            | 0.0300         | full diffusion
+   3   | 128                                            | 0.0364         | full diffusion
+   4   | 128                                            | 0.0305         | full diffusion
+   5   | 128                                            | 0.0317         | full diffusion
+   6   | 128                                            | 0.0308         | full diffusion
+
+== 4. Differential distinguisher (2^22 pairs per round, 4 input differences) ==
+  1 rounds: max |z| =   32703.9  BROKEN (non-random)
+  2 rounds: max |z| =     128.3  BROKEN (non-random)
+  3 rounds: max |z| =       3.5  looks random
+  4 rounds: max |z| =       2.9  looks random
+
+== 5. Linear distinguisher (2^18 plaintexts, all 128x128 single-bit masks) ==
+  1 rounds: max |z| =       3.9  looks random
+  2 rounds: max |z| =       4.2  looks random
+
+== 6. Integral / zero-sum (XOR over structured plaintext sets) ==
+  2^8 set, 1 rounds: 128 bits always zero-sum (random ~0.5)  BROKEN
+  2^8 set, 2 rounds: 128 bits always zero-sum (random ~0.5)  BROKEN
+  2^8 set, 3 rounds: 128 bits always zero-sum (random ~0.5)  BROKEN
+  2^8 set, 4 rounds:   0 bits always zero-sum (random ~0.5)  looks random
+  2^16 set, 1 rounds: 128 bits always zero-sum (random ~0.5)  BROKEN
+  2^16 set, 2 rounds: 128 bits always zero-sum (random ~0.5)  BROKEN
+  2^16 set, 3 rounds: 128 bits always zero-sum (random ~0.5)  BROKEN
+  2^16 set, 4 rounds:   2 bits always zero-sum (random ~0.5)  looks random
+  2^24 set, 1 rounds: 128 bits always zero-sum (random ~8.0)  BROKEN
+  2^24 set, 2 rounds: 128 bits always zero-sum (random ~8.0)  BROKEN
+  2^24 set, 3 rounds: 128 bits always zero-sum (random ~8.0)  BROKEN
+  2^24 set, 4 rounds:   5 bits always zero-sum (random ~8.0)  looks random
+
+== 7. Key schedule ==
+1 key-bit flip -> fraction of round-key bits changed, rounds 0..16:
+  0.27 0.50 0.50 0.50 0.50 0.50 0.50 0.49 0.50 0.50 0.50 0.50 0.50 0.50 0.50 0.50 0.50
+all-zero       : 17 distinct round keys of 17, any all-zero round key: false
+all-0xFF       : 17 distinct round keys of 17, any all-zero round key: false
+repeating 0x5A : 17 distinct round keys of 17, any all-zero round key: false
+
+Related-key (1 key-bit difference, 2^18 samples per round):
+  1 rounds: max |z| =       5.6  BROKEN (non-random)
+  2 rounds: max |z| =       3.2  looks random
+  3 rounds: max |z| =       2.6  looks random
+
+== 8. XHC640-Poly1305 keystream statistics (64 MiB, all-zero key, zero nonce = worst-case structured input) ==
+monobit z                     : -0.86    (|z| < 4 ok)
+byte chi-square (255 dof)     : 295    (expect 255 +/- 23; ok if 180..340)
+byte-pair chi-square (65535)  : 65855  (expect 65535 +/- 362; ok if 64100..67000)
+adjacent-block same-byte z    : +1.52    (|z| < 4 ok)
+
+== Summary ==
+differential: 2 rounds | linear: 0 | integral: 3 | related-key: 1
+best distinguisher reaches 3 of 16 rounds -> security margin 13 rounds (81%)
