@@ -13,6 +13,8 @@
 | Mix | invertible rotate-XOR across four 32-bit words |
 | Key schedule | chained, S-box-nonlinear update of 8 key words per round |
 | Mode | CTR: 96-bit random nonce + 32-bit counter |
+| Tamper detection | Encrypt-then-MAC, HMAC-SHA256 (32-byte tag), checked before decrypting |
+| Keys | enc and MAC keys derived from the master key via HMAC-SHA256 |
 | Output | 640 hieroglyphs (U+13000–U+1327F), 8 bytes → 7 glyphs (9.14 bits/glyph) |
 
 ## Usage
@@ -27,7 +29,8 @@ echo "hello" | ./target/release/hc640 encrypt --key $K --style html > msg.html
 
 ## Known gaps
 
-- No authentication (CTR is malleable). Next: add a MAC.
+- Tamper detection uses HMAC-SHA256, not a homemade MAC, so integrity holds even if the HC640 cipher is weak. Secrecy still rests on HC640.
+
 - No password KDF; keys are raw 256-bit hex.
 - Not constant-time (table S-box lookups).
 - Formal testing (avalanche, NIST STS, differential/linear on reduced rounds) is still to do.

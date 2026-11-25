@@ -1,6 +1,15 @@
 //! HC640 message container and renderers.
 //!
-//! Binary:  version (1) || nonce (12) || ciphertext
+//! Binary (v2):  version (1) || nonce (12) || ciphertext || tag (32)
+//!
+//! Tamper detection: encrypt-then-MAC with HMAC-SHA256 over version||nonce||ciphertext.
+//! The tag is checked in constant time *before* anything is decrypted.
+//! Separate encryption and MAC keys are derived from the 256-bit master key:
+//!   enc_key = HMAC-SHA256(master, "HC640 v2 enc")
+//!   mac_key = HMAC-SHA256(master, "HC640 v2 mac")
+//! HMAC-SHA256 is a vetted primitive, so integrity does not depend on the
+//! (unreviewed) HC640 cipher being strong.
+//!
 //! Then the binary is glyph-encoded and rendered as:
 //!   text  — "HC640:" followed by hieroglyphs
 //!   html  — a standalone page showing the same text large (view / print)
@@ -8,9 +17,15 @@
 use crate::cipher::{Hc640, KEY};
 use crate::ctr::{self, NONCE};
 use crate::glyph::{self, Symbol};
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+
+type HmacSha256 = Hmac<Sha256>;
 
 pub const MAGIC: &str = "HC640:";
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
+pub const TAG: usize = 32;
+const HEADER: usize = 1 + NONCE;
 
 #[derive(Clone, Copy)]
 pub enum Style {
@@ -18,26 +33,46 @@ pub enum Style {
     Html,
 }
 
+fn hmac(key: &[u8], data: &[u8]) -> HmacSha256 {
+    let mut m = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
+    m.update(data);
+    m
+}
+
+fn derive_keys(master: &[u8; KEY]) -> ([u8; KEY], [u8; KEY]) {
+    let enc = hmac(master, b"HC640 v2 enc").finalize().into_bytes().into();
+    let mac = hmac(master, b"HC640 v2 mac").finalize().into_bytes().into();
+    (enc, mac)
+}
+
 pub fn seal(key: &[u8; KEY], nonce: &[u8; NONCE], plaintext: &[u8]) -> Vec<Symbol> {
-    let mut msg = Vec::with_capacity(1 + NONCE + plaintext.len());
+    let (enc, mac) = derive_keys(key);
+    let mut msg = Vec::with_capacity(HEADER + plaintext.len() + TAG);
     msg.push(VERSION);
     msg.extend_from_slice(nonce);
     msg.extend_from_slice(plaintext);
-    ctr::apply(&Hc640::new(key), nonce, &mut msg[1 + NONCE..]);
+    ctr::apply(&Hc640::new(&enc), nonce, &mut msg[HEADER..]);
+    let tag = hmac(&mac, &msg).finalize().into_bytes();
+    msg.extend_from_slice(&tag);
     glyph::bytes_to_symbols(&msg)
 }
 
 pub fn open(key: &[u8; KEY], syms: &[Symbol]) -> Result<Vec<u8>, String> {
-    let mut msg = glyph::symbols_to_bytes(syms)?;
-    if msg.len() < 1 + NONCE {
+    const AUTH_FAIL: &str = "authentication failed: wrong key or message was tampered with";
+    let mut msg = glyph::symbols_to_bytes(syms).map_err(|_| AUTH_FAIL)?;
+    if msg.len() < HEADER + TAG {
         return Err("message too short".into());
     }
     if msg[0] != VERSION {
-        return Err(format!("unsupported HC640 version {}", msg[0]));
+        return Err(format!("unsupported HC640 version {} (expected {VERSION})", msg[0]));
     }
-    let nonce: [u8; NONCE] = msg[1..1 + NONCE].try_into().unwrap();
-    let mut pt = msg.split_off(1 + NONCE);
-    ctr::apply(&Hc640::new(key), &nonce, &mut pt);
+    let (enc, mac) = derive_keys(key);
+    let tag = msg.split_off(msg.len() - TAG);
+    hmac(&mac, &msg).verify_slice(&tag).map_err(|_| AUTH_FAIL)?;
+
+    let nonce: [u8; NONCE] = msg[1..HEADER].try_into().unwrap();
+    let mut pt = msg.split_off(HEADER);
+    ctr::apply(&Hc640::new(&enc), &nonce, &mut pt);
     Ok(pt)
 }
 
@@ -86,8 +121,30 @@ mod tests {
     }
 
     #[test]
-    fn wrong_key_gives_garbage() {
+    fn wrong_key_rejected() {
         let syms = seal(&[1u8; 32], &[0u8; 12], b"secret");
-        assert_ne!(open(&[2u8; 32], &syms).unwrap(), b"secret");
+        assert!(open(&[2u8; 32], &syms).unwrap_err().contains("authentication failed"));
+    }
+
+    #[test]
+    fn any_single_glyph_change_rejected() {
+        let key = [5u8; 32];
+        let syms = seal(&key, &[8u8; 12], b"Thou shalt not tamper");
+        // Every glyph position must fail decoding or authentication.
+        for i in 0..syms.len() {
+            let mut t = syms.clone();
+            t[i] = Symbol((t[i].0 + 1) % 640);
+            assert!(open(&key, &t).is_err(), "tamper at glyph {i} not detected");
+        }
+    }
+
+    #[test]
+    fn truncation_and_extension_rejected() {
+        let key = [5u8; 32];
+        let syms = seal(&key, &[8u8; 12], b"hello");
+        assert!(open(&key, &syms[..syms.len() - 7]).is_err());
+        let mut longer = syms.clone();
+        longer.extend_from_slice(&syms[..7]);
+        assert!(open(&key, &longer).is_err());
     }
 }
