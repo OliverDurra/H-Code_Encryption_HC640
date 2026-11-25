@@ -20,9 +20,12 @@
 //! constant time *before* anything is decrypted.
 //!   aead_key = HMAC-SHA256(master, "HC640 v6 aead")
 //!
-//! Then the binary is glyph-encoded and rendered as:
-//!   text  — "HC640:" followed by hieroglyphs
-//!   html  — a standalone page showing the same text large (view / print)
+//! Then the binary is rendered as:
+//!   text   — "HC640:"  followed by hieroglyphs (default; 9.14 bits per glyph, 4 UTF-8 bytes each)
+//!   ascii  — "HC640A:" followed by Base64url, wrapped at 76 columns (6 bits per byte; ~2.6x
+//!            smaller on disk than glyphs, safe for any ASCII channel)
+//!   html   — a standalone page showing the glyph text large (view / print)
+//! Encodings are public and reversible. They carry the ciphertext; they add no security.
 
 use crate::aead::{self, NONCE_LEN as NONCE, TAG_LEN as TAG};
 use crate::cipher::KEY;
@@ -35,6 +38,7 @@ use sha2::Sha256;
 type HmacSha256 = Hmac<Sha256>;
 
 pub const MAGIC: &str = "HC640:";
+pub const MAGIC_ASCII: &str = "HC640A:";
 pub const VERSION: u8 = 6; // v6: XHC640-Poly1305 AEAD, ML-KEM-1024
 pub const SALT: usize = 16;
 
@@ -52,6 +56,7 @@ const MAX_LANES: u8 = 16;
 #[derive(Clone, Copy)]
 pub enum Style {
     Text,
+    Ascii,
     Html,
 }
 
@@ -264,6 +269,20 @@ pub fn open_verified(secret: Secret, syms: &[Symbol], from: Option<&pq::PublicKe
 pub fn render(syms: &[Symbol], style: Style) -> String {
     let glyphs: String = syms.iter().map(|s| s.ch()).collect();
     match style {
+        Style::Ascii => {
+            use base64::Engine;
+            let bytes = glyph::symbols_to_bytes(syms).expect("symbols produced by seal are valid");
+            let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+            let mut out = String::from(MAGIC_ASCII);
+            for (i, c) in b64.chars().enumerate() {
+                if i > 0 && (i + MAGIC_ASCII.len()).is_multiple_of(76) {
+                    out.push('\n');
+                }
+                out.push(c);
+            }
+            out.push('\n');
+            out
+        }
         Style::Text => format!("{MAGIC}{glyphs}
 "),
         Style::Html => format!(
@@ -279,11 +298,20 @@ pub fn render(syms: &[Symbol], style: Style) -> String {
 }
 
 /// Parses the text form. Whitespace (e.g. line wraps) is ignored.
+/// Parses the glyph text form or the ASCII form (detected by prefix). Whitespace is ignored.
 pub fn parse(input: &str) -> Result<Vec<Symbol>, String> {
+    let input = input.trim();
+    if let Some(body) = input.strip_prefix(MAGIC_ASCII) {
+        use base64::Engine;
+        let clean: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(clean)
+            .map_err(|e| format!("invalid ASCII armor: {e}"))?;
+        return Ok(glyph::bytes_to_symbols(&bytes));
+    }
     input
-        .trim()
         .strip_prefix(MAGIC)
-        .ok_or("missing HC640: header")?
+        .ok_or("missing HC640: or HC640A: header")?
         .chars()
         .filter(|c| !c.is_whitespace())
         .map(|c| Symbol::from_char(c).ok_or_else(|| format!("unexpected character {c:?}")))
@@ -310,6 +338,9 @@ mod tests {
         let syms = seal_key(&key, pt);
         let parsed = parse(&render(&syms, Style::Text)).unwrap();
         assert_eq!(parsed, syms);
+        let ascii = render(&syms, Style::Ascii);
+        assert!(ascii.is_ascii() && ascii.lines().all(|l| l.len() <= 76));
+        assert_eq!(parse(&ascii).unwrap(), syms);
         assert_eq!(key_kind(&parsed).unwrap(), KeyKind::Key);
         assert_eq!(open(Secret::Key(&key), &parsed).unwrap(), pt);
     }
@@ -396,6 +427,22 @@ mod tests {
 
         let err = open_verified(Secret::Identity(&carol), &fwd, Some(&alice.public())).unwrap_err();
         assert!(err.contains("SIGNATURE INVALID"), "{err}");
+    }
+
+    #[test]
+    fn ascii_armor_roundtrip_and_tamper() {
+        let key = [3u8; 32];
+        for len in [0usize, 1, 50, 1000] {
+            let pt: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            let armored = render(&seal_key(&key, &pt), Style::Ascii);
+            assert_eq!(open(Secret::Key(&key), &parse(&armored).unwrap()).unwrap(), pt);
+            // flip one Base64 character
+            let mut chars: Vec<char> = armored.chars().collect();
+            let i = MAGIC_ASCII.len() + 3;
+            chars[i] = if chars[i] == 'A' { 'B' } else { 'A' };
+            let bad: String = chars.into_iter().collect();
+            assert!(parse(&bad).map(|s| open(Secret::Key(&key), &s)).map_or(true, |r| r.is_err()));
+        }
     }
 
     #[test]

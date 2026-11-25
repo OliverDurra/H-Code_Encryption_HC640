@@ -10,7 +10,7 @@ USAGE:
   hc640 keygen                          print a random 256-bit key (64 hex chars)
   hc640 pq-keygen NAME                  make a post-quantum key pair: NAME.pub (share) + NAME.sec (keep)
   hc640 fingerprint FILE.pub            show a public key's fingerprint (compare it in person)
-  hc640 encrypt <SECRET> [--sign YOU.sec] [--style text|html]   stdin -> stdout
+  hc640 encrypt <SECRET> [--sign YOU.sec] [--style text|ascii|html]   stdin -> stdout
   hc640 decrypt <SECRET> [--from THEM.pub]                      stdin -> stdout
 
 SIGNATURES (hybrid ML-DSA-65 + Ed25519):
@@ -135,6 +135,7 @@ fn main() {
             "--style" => {
                 style = match val().as_str() {
                     "text" => Style::Text,
+                    "ascii" => Style::Ascii,
                     "html" => Style::Html,
                     s => die(&format!("unknown style {s}")),
                 };

@@ -7,6 +7,7 @@ license = "MIT"
 
 [dependencies]
 argon2 = "0.5"
+base64 = "0.22"
 ed25519-dalek = "3.0.0"
 getrandom = "0.2"
 hmac = "0.12"

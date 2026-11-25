@@ -9,7 +9,7 @@ The goal: **XHC640-Poly1305** as a successor to XChaCha20-Poly1305, inside a hyb
 + ML-KEM-1024 + X25519        (hybrid key exchange, NIST category 5)
 + ML-DSA-65 + Ed25519         (hybrid signatures, NIST category 3)
 + Argon2id                    (password keys)
-→ 640-hieroglyph encoding
+→ output: 640-hieroglyph text (default) or ASCII (Base64url)
 ```
 
 ## Design
@@ -24,7 +24,7 @@ The goal: **XHC640-Poly1305** as a successor to XChaCha20-Poly1305, inside a hyb
 | Password keys | Argon2id, 64 MiB, 3 passes, random 16-byte salt; params stored in the message |
 | Public keys | Hybrid ML-KEM-1024 (FIPS 203) + X25519, secrets combined with HMAC-SHA256 |
 | Signatures | Hybrid ML-DSA-65 (FIPS 204) + Ed25519, both must verify; sign-then-encrypt, bound to the envelope |
-| Output | 640 hieroglyphs (U+13000–U+1327F), 8 bytes → 7 glyphs (9.14 bits/glyph) |
+| Output | `--style text`: 640 hieroglyphs (U+13000–U+1327F), 8 bytes → 7 glyphs. `--style ascii`: Base64url, 76-column lines. `--style html`: glyph page. Decrypt detects the form automatically. |
 
 ## Usage
 
@@ -50,6 +50,15 @@ echo "hello" | $B encrypt --to bob.pub --sign alice.sec > msg.txt
 $B decrypt --identity bob.sec --from alice.pub < msg.txt
 $B fingerprint alice.pub     # compare with Alice in person / by phone before trusting her .pub
 ```
+
+Any command takes `--style ascii` for plain letters, numbers and `-_` (email, forms, logs):
+`echo "hello" | $B encrypt --key $K --style ascii`.
+
+**The glyphs are an encoding, not encryption.** The mapping is public and reversible, like Base64, so it
+adds no mathematical security. All of that comes from the 256-bit key and the cipher. They also cost space:
+each glyph is 4 bytes in UTF-8, so a glyph message is ~2.6× larger on disk than ASCII. Measured on one
+post-quantum message: 1,462 glyphs = 5,830 bytes, vs 2,250 bytes as ASCII. Use glyphs for identity and
+look; use ASCII for size and compatibility.
 
 `--password-file PATH` reads the password from a file, for scripts. There is no
 `--password VALUE` flag on purpose: command-line arguments leak into shell history and `ps`.
