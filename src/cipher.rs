@@ -66,7 +66,7 @@ pub(crate) fn tables() -> &'static Tables {
     T.get_or_init(|| {
         let mut sbox = [0u8; 256];
         let mut inv = [0u8; 256];
-        for x in 0..256usize {
+        for (x, slot) in sbox.iter_mut().enumerate() {
             let b = gf_inv(x as u8);
             let s = b
                 ^ b.rotate_left(1)
@@ -74,7 +74,7 @@ pub(crate) fn tables() -> &'static Tables {
                 ^ b.rotate_left(3)
                 ^ b.rotate_left(4)
                 ^ SBOX_CONST;
-            sbox[x] = s;
+            *slot = s;
             inv[s as usize] = x as u8;
         }
         Tables { sbox, inv }
