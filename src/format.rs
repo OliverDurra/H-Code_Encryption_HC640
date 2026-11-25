@@ -5,6 +5,7 @@
 //!
 //!   kdf = 0  raw 256-bit key, no params
 //!   kdf = 1  Argon2id password key: m_cost KiB (u32 BE) || t_cost (u32 BE) || lanes (1) || salt (16)
+//!   kdf = 2  post-quantum public key (hybrid ML-KEM-768 + X25519): eph_x25519 (32) || mlkem_ct (1088)
 //!
 //! Everything before the tag (including the KDF params) is covered by the MAC.
 //!
@@ -20,6 +21,7 @@
 use crate::cipher::{Hc640, KEY};
 use crate::ctr::{self, NONCE};
 use crate::glyph::{self, Symbol};
+use crate::pq;
 use argon2::{Algorithm, Argon2, Params, Version};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -33,6 +35,7 @@ pub const SALT: usize = 16;
 
 const KDF_RAW: u8 = 0;
 const KDF_ARGON2ID: u8 = 1;
+const KDF_HYBRID_PQ: u8 = 2;
 const ARGON_PARAMS_LEN: usize = 4 + 4 + 1 + SALT;
 
 /// Upper bounds accepted when *decrypting*, so a hostile message can't make us
@@ -66,6 +69,18 @@ impl Default for KdfParams {
 pub enum Secret<'a> {
     Key(&'a [u8; KEY]),
     Password(&'a [u8]),
+    /// Encrypt to someone's post-quantum public key.
+    Recipient(&'a pq::PublicKey),
+    /// Decrypt with your post-quantum secret key.
+    Identity(&'a pq::SecretKey),
+}
+
+/// What kind of secret a message needs.
+#[derive(Debug, PartialEq, Eq)]
+pub enum KeyKind {
+    Key,
+    Password,
+    PublicKey,
 }
 
 fn hmac(key: &[u8], data: &[u8]) -> HmacSha256 {
@@ -112,6 +127,13 @@ pub fn seal(
             msg.extend_from_slice(salt);
             password_to_key(pw, salt, kdf)?
         }
+        Secret::Recipient(pk) => {
+            msg.push(KDF_HYBRID_PQ);
+            let (header, master) = pq::encapsulate(pk)?;
+            msg.extend_from_slice(&header);
+            master
+        }
+        Secret::Identity(_) => return Err("encrypt to a public key, not with a secret key".into()),
     };
     let (enc, mac) = derive_subkeys(&master);
     msg.extend_from_slice(nonce);
@@ -123,12 +145,12 @@ pub fn seal(
     Ok(glyph::bytes_to_symbols(&msg))
 }
 
-/// True if the message needs a password (vs. a raw key).
-pub fn needs_password(syms: &[Symbol]) -> Result<bool, String> {
+pub fn key_kind(syms: &[Symbol]) -> Result<KeyKind, String> {
     let msg = glyph::symbols_to_bytes(syms)?;
     match msg.get(..2) {
-        Some([VERSION, KDF_RAW]) => Ok(false),
-        Some([VERSION, KDF_ARGON2ID]) => Ok(true),
+        Some([VERSION, KDF_RAW]) => Ok(KeyKind::Key),
+        Some([VERSION, KDF_ARGON2ID]) => Ok(KeyKind::Password),
+        Some([VERSION, KDF_HYBRID_PQ]) => Ok(KeyKind::PublicKey),
         Some([VERSION, k]) => Err(format!("unknown key type {k}")),
         Some([v, _]) => Err(format!("unsupported HC640 version {v} (expected {VERSION})")),
         _ => Err("message too short".into()),
@@ -159,8 +181,13 @@ pub fn open(secret: Secret, syms: &[Symbol]) -> Result<Vec<u8>, String> {
             let salt: [u8; SALT] = p[9..].try_into().unwrap();
             (password_to_key(pw, &salt, kdf)?, 2 + ARGON_PARAMS_LEN)
         }
-        (KDF_RAW, Secret::Password(_)) => return Err("this message was encrypted with a key, not a password".into()),
-        (KDF_ARGON2ID, Secret::Key(_)) => return Err("this message was encrypted with a password, not a key".into()),
+        (KDF_HYBRID_PQ, Secret::Identity(sk)) => {
+            let h = msg.get(2..2 + pq::HEADER_LEN).ok_or("message too short")?;
+            (pq::decapsulate(sk, h)?, 2 + pq::HEADER_LEN)
+        }
+        (KDF_RAW, _) => return Err("this message was encrypted with a key; use --key".into()),
+        (KDF_ARGON2ID, _) => return Err("this message was encrypted with a password; use --password".into()),
+        (KDF_HYBRID_PQ, _) => return Err("this message was encrypted to a public key; use --identity".into()),
         (k, _) => return Err(format!("unknown key type {k}")),
     };
     if msg.len() < header + NONCE + TAG {
@@ -225,7 +252,7 @@ mod tests {
         let syms = seal_key(&key, pt);
         let parsed = parse(&render(&syms, Style::Text)).unwrap();
         assert_eq!(parsed, syms);
-        assert!(!needs_password(&parsed).unwrap());
+        assert_eq!(key_kind(&parsed).unwrap(), KeyKind::Key);
         assert_eq!(open(Secret::Key(&key), &parsed).unwrap(), pt);
     }
 
@@ -233,10 +260,28 @@ mod tests {
     fn password_roundtrip() {
         let pt = b"The Lord is my shepherd";
         let syms = seal(Secret::Password(b"correct horse"), &N, &S, FAST, pt).unwrap();
-        assert!(needs_password(&syms).unwrap());
+        assert_eq!(key_kind(&syms).unwrap(), KeyKind::Password);
         assert_eq!(open(Secret::Password(b"correct horse"), &syms).unwrap(), pt);
         assert!(open(Secret::Password(b"wrong horse"), &syms).unwrap_err().contains("authentication failed"));
         assert!(open(Secret::Key(&[0u8; 32]), &syms).is_err());
+    }
+
+    #[test]
+    fn post_quantum_roundtrip_and_tamper() {
+        let sk = pq::SecretKey::generate();
+        let pk = sk.public();
+        let pt = b"In Him we have redemption";
+        let syms = seal(Secret::Recipient(&pk), &N, &S, FAST, pt).unwrap();
+        assert_eq!(key_kind(&syms).unwrap(), KeyKind::PublicKey);
+        assert_eq!(open(Secret::Identity(&sk), &syms).unwrap(), pt);
+        let other = pq::SecretKey::generate();
+        assert!(open(Secret::Identity(&other), &syms).unwrap_err().contains("authentication failed"));
+        assert!(open(Secret::Key(&[0u8; 32]), &syms).is_err());
+        for i in 0..syms.len() {
+            let mut t = syms.clone();
+            t[i] = Symbol((t[i].0 + 1) % 640);
+            assert!(open(Secret::Identity(&sk), &t).is_err(), "tamper at glyph {i} not detected");
+        }
     }
 
     #[test]

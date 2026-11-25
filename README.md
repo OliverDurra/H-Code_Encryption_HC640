@@ -15,6 +15,7 @@
 | Mode | CTR: 96-bit random nonce + 32-bit counter |
 | Tamper detection | Encrypt-then-MAC, HMAC-SHA256 (32-byte tag), checked before decrypting |
 | Password keys | Argon2id, 64 MiB, 3 passes, random 16-byte salt; params stored in the message |
+| Post-quantum public keys | Hybrid ML-KEM-768 (FIPS 203) + X25519, secrets combined with HMAC-SHA256 |
 | Subkeys | enc and MAC keys derived from the master key via HMAC-SHA256 |
 | Output | 640 hieroglyphs (U+13000–U+1327F), 8 bytes → 7 glyphs (9.14 bits/glyph) |
 
@@ -31,10 +32,23 @@ $B decrypt --password < msg.txt
 # Raw 256-bit key
 K=$($B keygen)
 echo "hello" | $B encrypt --key $K --style html > msg.html
+
+# Post-quantum public key (no shared secret needed)
+$B pq-keygen alice                                   # alice.pub (share) + alice.sec (keep private)
+echo "hello" | $B encrypt --to alice.pub > msg.txt
+$B decrypt --identity alice.sec < msg.txt
 ```
 
 `--password-file PATH` reads the password from a file, for scripts. There is no
 `--password VALUE` flag on purpose: command-line arguments leak into shell history and `ps`.
+
+## Post-quantum status
+
+- Symmetric parts (256-bit HC640 key, HMAC-SHA256, Argon2id) are already quantum-resistant:
+  Grover's algorithm cuts a 256-bit key to ~128-bit strength, still out of reach.
+- Public-key mode uses a hybrid: ML-KEM-768 *and* X25519. Breaking it takes breaking both.
+- Cost: a post-quantum message carries ~1050 extra glyphs (the 1088-byte ML-KEM ciphertext).
+- No signatures yet: anyone with your `.pub` can send you a message, and you can't tell who sent it.
 
 ## Known gaps
 

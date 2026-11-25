@@ -1,4 +1,5 @@
-use hc640::format::{self, KdfParams, Secret, Style, SALT};
+use hc640::format::{self, KdfParams, KeyKind, Secret, Style, SALT};
+use hc640::pq;
 use std::io::{Read, Write};
 use std::process::exit;
 
@@ -7,6 +8,7 @@ HC640 — H-Code Encryption (EXPERIMENTAL, unreviewed; do not protect real data)
 
 USAGE:
   hc640 keygen                          print a random 256-bit key (64 hex chars)
+  hc640 pq-keygen NAME                  make a post-quantum key pair: NAME.pub (share) + NAME.sec (keep)
   hc640 encrypt <SECRET> [--style text|html]          stdin -> stdout
   hc640 decrypt <SECRET>                              stdin -> stdout
 
@@ -15,6 +17,8 @@ SECRET (pick one):
   --password-file PATH    read the password from a file (first line)
   --key HEX               raw 256-bit key (64 hex chars)
   --key-file PATH         raw key from a file
+  --to PATH               (encrypt) post-quantum: encrypt to someone's .pub file
+  --identity PATH         (decrypt) post-quantum: decrypt with your .sec file
 ";
 
 fn die(msg: &str) -> ! {
@@ -46,6 +50,8 @@ fn random<const N: usize>() -> [u8; N] {
 
 enum Src {
     Key([u8; 32]),
+    Recipient(pq::PublicKey),
+    Identity(pq::SecretKey),
     Password(String),
     PromptPassword,
 }
@@ -54,9 +60,19 @@ fn prompt(label: &str) -> String {
     rpassword::prompt_password(label).unwrap_or_else(|e| die(&format!("cannot read password from terminal: {e}")))
 }
 
+/// Write a secret key file readable only by the owner (on Unix).
+fn write_secret_file(path: &str, contents: &str) {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut f = opts.open(path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
+    f.write_all(contents.as_bytes()).unwrap_or_else(|e| die(&format!("{path}: {e}")));
+}
+
 /// Turns `--password` into an actual password by prompting (twice when encrypting).
 fn resolve(src: Option<Src>, confirm: bool) -> Src {
-    match src.unwrap_or_else(|| die("missing secret (--password, --key, ...)")) {
+    match src.unwrap_or_else(|| die("missing secret (--password, --key, --to, --identity, ...)")) {
         Src::PromptPassword => {
             let a = prompt("Password: ");
             if confirm && a != prompt("Confirm password: ") {
@@ -72,6 +88,8 @@ fn secret(src: &Src) -> Secret<'_> {
     match src {
         Src::Key(k) => Secret::Key(k),
         Src::Password(p) => Secret::Password(p.as_bytes()),
+        Src::Recipient(pk) => Secret::Recipient(pk),
+        Src::Identity(sk) => Secret::Identity(sk),
         Src::PromptPassword => unreachable!("resolved before use"),
     }
 }
@@ -84,6 +102,7 @@ fn main() {
     });
 
     let mut src = None;
+    let mut name: Option<String> = None;
     let mut style = Style::Text;
     let mut it = args.iter().skip(1);
     while let Some(a) = it.next() {
@@ -92,6 +111,8 @@ fn main() {
             "--key" => Some(Src::Key(parse_key(&val()))),
             "--key-file" => Some(Src::Key(parse_key(&read_file(&val())))),
             "--password" => Some(Src::PromptPassword),
+            "--to" => Some(Src::Recipient(pq::PublicKey::from_text(&read_file(&val())).unwrap_or_else(|e| die(&e)))),
+            "--identity" => Some(Src::Identity(pq::SecretKey::from_text(&read_file(&val())).unwrap_or_else(|e| die(&e)))),
             "--password-file" => {
                 let s = read_file(&val());
                 Some(Src::Password(s.lines().next().unwrap_or("").to_string()))
@@ -104,11 +125,15 @@ fn main() {
                 };
                 None
             }
+            _ if cmd == "pq-keygen" && name.is_none() => {
+                name = Some(a.clone());
+                None
+            }
             _ => die(&format!("unknown argument {a}")),
         };
         if new_src.is_some() {
             if src.is_some() {
-                die("give only one of --key, --key-file, --password, --password-file");
+                die("give only one secret (--key, --key-file, --password, --password-file, --to, --identity)");
             }
             src = new_src;
         }
@@ -120,8 +145,24 @@ fn main() {
             let k: [u8; 32] = random();
             writeln!(out, "{}", k.iter().map(|b| format!("{b:02x}")).collect::<String>()).unwrap();
         }
+        "pq-keygen" => {
+            let name = name.unwrap_or_else(|| die("usage: hc640 pq-keygen NAME"));
+            let (pub_path, sec_path) = (format!("{name}.pub"), format!("{name}.sec"));
+            for p in [&pub_path, &sec_path] {
+                if std::path::Path::new(p).exists() {
+                    die(&format!("{p} already exists; not overwriting"));
+                }
+            }
+            let sk = pq::SecretKey::generate();
+            write_secret_file(&sec_path, &sk.to_text());
+            std::fs::write(&pub_path, sk.public().to_text()).unwrap_or_else(|e| die(&format!("{pub_path}: {e}")));
+            eprintln!("wrote {pub_path} (share this) and {sec_path} (keep private)");
+        }
         "encrypt" => {
             let src = resolve(src, true);
+            if let Src::Identity(_) = &src {
+                die("encrypt with --to THEIR.pub; --identity is for decrypting");
+            }
             if let Src::Password(p) = &src {
                 if p.is_empty() {
                     die("empty password");
@@ -143,12 +184,19 @@ fn main() {
             let text = String::from_utf8(input).unwrap_or_else(|_| die("input is not UTF-8"));
             let syms = format::parse(&text).unwrap_or_else(|e| die(&e));
             // Catch key/password mismatch before prompting for anything.
-            let gave_password = matches!(src, Some(Src::Password(_) | Src::PromptPassword));
-            match format::needs_password(&syms) {
-                Ok(true) if !gave_password => die("this message was encrypted with a password; use --password"),
-                Ok(false) if gave_password => die("this message was encrypted with a key; use --key or --key-file"),
+            let gave = match &src {
+                Some(Src::Password(_) | Src::PromptPassword) => KeyKind::Password,
+                Some(Src::Key(_)) => KeyKind::Key,
+                Some(Src::Identity(_)) => KeyKind::PublicKey,
+                Some(Src::Recipient(_)) => die("decrypt with --identity YOUR.sec; --to is for encrypting"),
+                None => die("missing secret (--password, --key, --identity, ...)"),
+            };
+            match format::key_kind(&syms) {
+                Ok(k) if k == gave => {}
+                Ok(KeyKind::Password) => die("this message was encrypted with a password; use --password"),
+                Ok(KeyKind::Key) => die("this message was encrypted with a key; use --key or --key-file"),
+                Ok(KeyKind::PublicKey) => die("this message was encrypted to a public key; use --identity"),
                 Err(e) => die(&e),
-                _ => {}
             }
             let src = resolve(src, false);
             let pt = format::open(secret(&src), &syms).unwrap_or_else(|e| die(&e));

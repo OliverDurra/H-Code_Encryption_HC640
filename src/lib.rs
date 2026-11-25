@@ -6,3 +6,4 @@ pub mod cipher;
 pub mod ctr;
 pub mod format;
 pub mod glyph;
+pub mod pq;
