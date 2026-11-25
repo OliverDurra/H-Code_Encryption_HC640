@@ -61,9 +61,20 @@ The same reduction as XChaCha20-Poly1305:
 So confidentiality and integrity reduce to **HC640 being a secure PRP**. That is the unproven
 assumption. See `CRYPTANALYSIS.md`.
 
-## Use inside HC640 messages (format v6)
+## Use inside HC640 messages (format v7)
 
 ```
-aead_key = HMAC-SHA256(master, "HC640 v6 aead")
-A        = message header (version || kdf || kdf params || nonce)
+A = message header (version || kdf || kdf params || nonce || suite)
+
+suite 1 (hc640):    k_h = HMAC-SHA256(master, "HC640 v7 xhc640-poly1305")
+                    out = XHC640-Poly1305(k_h, nonce, A, payload)
+
+suite 2 (cascade):  k_x = HMAC-SHA256(master, "HC640 v7 xchacha20-poly1305")
+                    k_h = HMAC-SHA256(master, "HC640 v7 xhc640-poly1305")
+                    mid = XChaCha20-Poly1305(k_x, nonce, A, payload)       ct || tag_x
+                    out = XHC640-Poly1305 (k_h, nonce, A, mid)             ct' || tag_h
 ```
+
+Opening checks `tag_h`, then `tag_x`, each before its layer decrypts. Reusing the nonce across
+the two layers is safe because the keys are independent. The suite byte is part of `A`, so a
+cascade message can't be relabelled as single-layer.

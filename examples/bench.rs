@@ -2,7 +2,7 @@
 //! Run: cargo run --release --example bench
 use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::XChaCha20Poly1305;
-use hc640::{aead, cipher::Hc640};
+use hc640::{aead, cipher::Hc640, suite::{self, Suite}};
 use std::time::Instant;
 
 fn mbps(bytes: usize, f: impl FnOnce()) -> f64 {
@@ -14,7 +14,7 @@ fn mbps(bytes: usize, f: impl FnOnce()) -> f64 {
 fn main() {
     let key = [7u8; 32];
     let nonce = [1u8; 24];
-    println!("{:<14} {:>22} {:>22}", "message size", "XHC640-Poly1305 MB/s", "XChaCha20-Poly1305 MB/s");
+    println!("{:<14} {:>22} {:>22} {:>14}", "message size", "XHC640-Poly1305 MB/s", "XChaCha20-Poly1305 MB/s", "cascade MB/s");
     for (size, reps) in [(64usize, 20_000usize), (1024, 4_000), (64 << 10, 100), (16 << 20, 1)] {
         let mut buf = vec![0u8; size];
         let hk = aead::XHc640Poly1305::new(&key);
@@ -23,7 +23,11 @@ fn main() {
         let x = mbps(size * reps, || for _ in 0..reps {
             std::hint::black_box(c.encrypt_inout_detached(&nonce.into(), b"", (&mut buf[..]).into()).unwrap());
         });
-        println!("{:<14} {:>22.1} {:>22.1}   ({:.0}x)", format!("{size} B"), h, x, x / h);
+        let master = [9u8; 32];
+        let cs = mbps(size * reps, || for _ in 0..reps {
+            std::hint::black_box(suite::seal(Suite::Cascade, &master, &nonce, b"", buf.clone()).unwrap());
+        });
+        println!("{:<14} {:>22.1} {:>22.1} {:>14.1}   (XChaCha {:.0}x faster than HC640)", format!("{size} B"), h, x, cs, x / h);
     }
 
     // dudect-style: fixed all-zero blocks vs random, randomly interleaved

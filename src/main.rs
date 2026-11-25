@@ -1,5 +1,6 @@
 use hc640::format::{self, KdfParams, KeyKind, Secret, Style, SALT};
 use hc640::pq;
+use hc640::suite::Suite;
 use std::io::{Read, Write};
 use std::process::exit;
 
@@ -10,8 +11,13 @@ USAGE:
   hc640 keygen                          print a random 256-bit key (64 hex chars)
   hc640 pq-keygen NAME                  make a post-quantum key pair: NAME.pub (share) + NAME.sec (keep)
   hc640 fingerprint FILE.pub            show a public key's fingerprint (compare it in person)
-  hc640 encrypt <SECRET> [--sign YOU.sec] [--style text|ascii|html]   stdin -> stdout
+  hc640 encrypt <SECRET> [--sign YOU.sec] [--style text|ascii|html]
+                                        [--suite cascade|hc640]   stdin -> stdout
   hc640 decrypt <SECRET> [--from THEM.pub]                      stdin -> stdout
+
+CIPHER SUITE (encrypt; decrypt reads it from the message):
+  --suite cascade         XChaCha20-Poly1305 + XHC640-Poly1305, independent keys (default)
+  --suite hc640           XHC640-Poly1305 only
 
 SIGNATURES (hybrid ML-DSA-65 + Ed25519):
   --sign YOU.sec          sign the message with your key (works with any SECRET)
@@ -111,6 +117,7 @@ fn main() {
     let mut signer: Option<pq::SecretKey> = None;
     let mut from: Option<pq::PublicKey> = None;
     let mut style = Style::Text;
+    let mut suite = Suite::Cascade;
     let mut it = args.iter().skip(1);
     while let Some(a) = it.next() {
         let mut val = || it.next().unwrap_or_else(|| die(&format!("{a} needs a value"))).clone();
@@ -130,6 +137,14 @@ fn main() {
             }
             "--from" => {
                 from = Some(pq::PublicKey::from_text(&read_file(&val())).unwrap_or_else(|e| die(&e)));
+                None
+            }
+            "--suite" => {
+                suite = match val().as_str() {
+                    "cascade" => Suite::Cascade,
+                    "hc640" => Suite::Hc640,
+                    s => die(&format!("unknown suite {s} (cascade or hc640)")),
+                };
                 None
             }
             "--style" => {
@@ -205,7 +220,7 @@ fn main() {
             if signer.as_ref().is_some_and(|k| !k.can_sign()) {
                 die("that secret key file is an old format without signing keys; run pq-keygen again");
             }
-            let syms = format::seal_signed(secret(&src), &random(), &salt, KdfParams::default(), &input, signer.as_ref())
+            let syms = format::seal_with(suite, secret(&src), &random(), &salt, KdfParams::default(), &input, signer.as_ref())
                 .unwrap_or_else(|e| die(&e));
             out.write_all(format::render(&syms, style).as_bytes()).unwrap();
         }

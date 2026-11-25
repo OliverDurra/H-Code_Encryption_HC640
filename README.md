@@ -3,9 +3,11 @@
 > **Experimental.** HC640 is a home-grown cipher. It has had no outside review. Do not use it to protect real data.
 
 The goal: **XHC640-Poly1305** as a successor to XChaCha20-Poly1305, inside a hybrid post-quantum stack.
+By default it runs as a **cascade** with XChaCha20-Poly1305, so a break in either cipher alone doesn't expose the data.
 
 ```
-  XHC640-Poly1305 AEAD        (HC640 cipher + Poly1305; same construction as XChaCha20-Poly1305)
+  cascade (default)           XChaCha20-Poly1305 (inner) → XHC640-Poly1305 (outer), independent keys
+                              or --suite hc640: XHC640-Poly1305 only
 + ML-KEM-1024 + X25519        (hybrid key exchange, NIST category 5)
 + ML-DSA-65 + Ed25519         (hybrid signatures, NIST category 3)
 + Argon2id                    (password keys)
@@ -21,6 +23,7 @@ The goal: **XHC640-Poly1305** as a successor to XChaCha20-Poly1305, inside a hyb
 | Linear layer | byte permutation `i ← 5i mod 16`, then rotate-XOR word mix × 2 (branch number 8, proven) |
 | Key schedule | 256-bit Feistel; round function = 2 key-less HC640 rounds + constant |
 | AEAD | **XHC640-Poly1305**: 24-byte random-safe nonce, 16-byte tag, associated data. Spec: [docs/SPEC.md](docs/SPEC.md) |
+| Suites | `cascade` (default): XChaCha20-Poly1305 then XHC640-Poly1305, keys from HMAC-SHA256(master, label), both tags must verify. `hc640`: XHC640-Poly1305 only. The suite byte is authenticated, so it can't be downgraded. |
 | Password keys | Argon2id, 64 MiB, 3 passes, random 16-byte salt; params stored in the message |
 | Public keys | Hybrid ML-KEM-1024 (FIPS 203) + X25519, secrets combined with HMAC-SHA256 |
 | Signatures | Hybrid ML-DSA-65 (FIPS 204) + Ed25519, both must verify; sign-then-encrypt, bound to the envelope |
@@ -93,9 +96,12 @@ Measured on this machine (`cargo run --release --example bench`):
 
 ## Security notes
 
-- **Integrity now depends on HC640.** Poly1305's one-time key comes from the HC640 keystream, the same
-  as in ChaCha20-Poly1305. A break in HC640 breaks both secrecy and tamper detection. (Versions ≤ 5 used
-  HMAC-SHA256, whose integrity held even if HC640 failed. That was safer, but not an XChaCha-style AEAD.)
+- **Cascade (default): an attacker must break both ciphers.** Secrecy holds if either XChaCha20 or
+  HC640 holds. Tamper detection requires forging both tags. Tests simulate a total break of each cipher
+  (handing the attacker that layer's key) and confirm the other layer still rejects forgeries.
+  Cost: +16 bytes per message and ~10% speed vs HC640 alone.
+- **`--suite hc640`: integrity depends on HC640.** Poly1305's one-time key comes from the HC640 keystream,
+  as in ChaCha20-Poly1305, so a break in HC640 breaks both secrecy and tamper detection.
 - **Post-quantum:** symmetric parts give ~128-bit security against Grover. The public-key layer is the
   ML-KEM-1024 + X25519 and ML-DSA-65 + Ed25519 hybrid; breaking it means breaking both halves.
 - **Size:** a post-quantum message carries ~1,440 glyphs of overhead (the ML-KEM-1024 ciphertext is 1,568 bytes).

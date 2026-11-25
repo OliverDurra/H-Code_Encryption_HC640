@@ -7,3 +7,4 @@ pub mod cipher;
 pub mod format;
 pub mod glyph;
 pub mod pq;
+pub mod suite;

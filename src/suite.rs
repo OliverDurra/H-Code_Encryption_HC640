@@ -1,0 +1,158 @@
+//! Cipher suites for HC640 messages.
+//!
+//! Suite 1 (`hc640`): XHC640-Poly1305 only.
+//! Suite 2 (`cascade`, default): XChaCha20-Poly1305 (inner, vetted) then XHC640-Poly1305 (outer),
+//! under independent keys:
+//!
+//! ```text
+//!   k_x = HMAC-SHA256(master, "HC640 v7 xchacha20-poly1305")
+//!   k_h = HMAC-SHA256(master, "HC640 v7 xhc640-poly1305")
+//!   inner = XChaCha20-Poly1305(k_x, nonce, aad, payload)          -> ct || tag_x
+//!   outer = XHC640-Poly1305 (k_h, nonce, aad, ct || tag_x)        -> ct' || tag_h
+//! ```
+//!
+//! Confidentiality holds if EITHER cipher is secure (independent keys). Integrity: both tags must
+//! verify, so a forger must break both. Same nonce for both layers is safe because the keys are
+//! independent. Cost: +16 bytes, and roughly the speed of the slower layer (HC640).
+
+use crate::aead::{XHc640Poly1305, NONCE_LEN, TAG_LEN};
+use chacha20poly1305::aead::{AeadInOut, KeyInit};
+use chacha20poly1305::XChaCha20Poly1305;
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Suite {
+    Hc640 = 1,
+    Cascade = 2,
+}
+
+impl Suite {
+    pub fn from_byte(b: u8) -> Result<Self, String> {
+        match b {
+            1 => Ok(Suite::Hc640),
+            2 => Ok(Suite::Cascade),
+            x => Err(format!("unknown cipher suite {x}")),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Suite::Hc640 => "XHC640-Poly1305",
+            Suite::Cascade => "cascade: XChaCha20-Poly1305 + XHC640-Poly1305",
+        }
+    }
+
+    /// Bytes added to the payload.
+    pub fn overhead(self) -> usize {
+        match self {
+            Suite::Hc640 => TAG_LEN,
+            Suite::Cascade => 2 * TAG_LEN,
+        }
+    }
+}
+
+fn derive(master: &[u8; 32], label: &[u8]) -> [u8; 32] {
+    let mut m = Hmac::<Sha256>::new_from_slice(master).expect("any key length");
+    m.update(label);
+    m.finalize().into_bytes().into()
+}
+
+fn hc_key(master: &[u8; 32]) -> [u8; 32] {
+    derive(master, b"HC640 v7 xhc640-poly1305")
+}
+
+fn x_key(master: &[u8; 32]) -> [u8; 32] {
+    derive(master, b"HC640 v7 xchacha20-poly1305")
+}
+
+/// Encrypts `payload` in place-ish; returns ciphertext with tag(s) appended.
+pub fn seal(suite: Suite, master: &[u8; 32], nonce: &[u8; NONCE_LEN], aad: &[u8], mut buf: Vec<u8>) -> Result<Vec<u8>, String> {
+    if suite == Suite::Cascade {
+        let x = XChaCha20Poly1305::new(&x_key(master).into());
+        let tag = x
+            .encrypt_inout_detached(&(*nonce).into(), aad, (&mut buf[..]).into())
+            .map_err(|_| "XChaCha20-Poly1305 encryption failed")?;
+        buf.extend_from_slice(&tag);
+    }
+    let tag = XHc640Poly1305::new(&hc_key(master)).seal(nonce, aad, &mut buf)?;
+    buf.extend_from_slice(&tag);
+    Ok(buf)
+}
+
+/// Verifies and decrypts. Each layer's tag is checked before that layer decrypts.
+pub fn open(suite: Suite, master: &[u8; 32], nonce: &[u8; NONCE_LEN], aad: &[u8], mut buf: Vec<u8>) -> Result<Vec<u8>, String> {
+    const FAIL: &str = "authentication failed";
+    if buf.len() < suite.overhead() {
+        return Err(FAIL.into());
+    }
+    let tag_h: [u8; TAG_LEN] = buf.split_off(buf.len() - TAG_LEN).try_into().unwrap();
+    XHc640Poly1305::new(&hc_key(master)).open(nonce, aad, &mut buf, &tag_h).map_err(|_| FAIL)?;
+    if suite == Suite::Cascade {
+        let tag_x: [u8; TAG_LEN] = buf.split_off(buf.len() - TAG_LEN).try_into().unwrap();
+        XChaCha20Poly1305::new(&x_key(master).into())
+            .decrypt_inout_detached(&(*nonce).into(), aad, (&mut buf[..]).into(), &tag_x.into())
+            .map_err(|_| FAIL)?;
+    }
+    Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const M: [u8; 32] = [0x11; 32];
+    const N: [u8; 24] = [0x22; 24];
+
+    #[test]
+    fn roundtrip_both_suites() {
+        for suite in [Suite::Hc640, Suite::Cascade] {
+            for len in [0usize, 1, 100, 5000] {
+                let pt: Vec<u8> = (0..len).map(|i| (i * 13) as u8).collect();
+                let ct = seal(suite, &M, &N, b"hdr", pt.clone()).unwrap();
+                assert_eq!(ct.len(), len + suite.overhead());
+                assert_eq!(open(suite, &M, &N, b"hdr", ct.clone()).unwrap(), pt);
+                assert!(open(suite, &M, &N, b"hdX", ct.clone()).is_err());
+                for i in 0..ct.len().min(64) {
+                    let mut bad = ct.clone();
+                    bad[i] ^= 1;
+                    assert!(open(suite, &M, &N, b"hdr", bad).is_err());
+                }
+            }
+        }
+    }
+
+    /// Simulate a total break of HC640: the attacker can strip and re-apply the OUTER layer at will
+    /// (we hand them k_h). They still can't forge: the inner XChaCha20-Poly1305 tag catches it.
+    #[test]
+    fn inner_layer_holds_if_hc640_is_broken() {
+        let ct = seal(Suite::Cascade, &M, &N, b"hdr", b"pay the carpenter 30 silver".to_vec()).unwrap();
+        let outer = XHc640Poly1305::new(&hc_key(&M));
+        let mut inner = ct[..ct.len() - TAG_LEN].to_vec();
+        let tag_h: [u8; 16] = ct[ct.len() - TAG_LEN..].try_into().unwrap();
+        outer.open(&N, b"hdr", &mut inner, &tag_h).unwrap();
+        inner[0] ^= 0x01; // flip a bit of the XChaCha ciphertext
+        let tag_h2 = outer.seal(&N, b"hdr", &mut inner).unwrap();
+        inner.extend_from_slice(&tag_h2);
+        assert!(open(Suite::Cascade, &M, &N, b"hdr", inner).is_err());
+    }
+
+    /// Simulate a total break of XChaCha20: attacker forges a valid inner layer (we hand them k_x).
+    /// The outer XHC640-Poly1305 tag still catches it.
+    #[test]
+    fn outer_layer_holds_if_xchacha_is_broken() {
+        let ct = seal(Suite::Cascade, &M, &N, b"hdr", b"original".to_vec()).unwrap();
+        let mut forged = b"forged!!".to_vec();
+        let tag_x = XChaCha20Poly1305::new(&x_key(&M).into())
+            .encrypt_inout_detached(&N.into(), b"hdr", (&mut forged[..]).into())
+            .unwrap();
+        forged.extend_from_slice(&tag_x);
+        forged.extend_from_slice(&ct[ct.len() - TAG_LEN..]); // keep the old outer tag; no k_h
+        assert!(open(Suite::Cascade, &M, &N, b"hdr", forged).is_err());
+    }
+
+    #[test]
+    fn layer_keys_are_independent() {
+        assert_ne!(hc_key(&M), x_key(&M));
+    }
+}

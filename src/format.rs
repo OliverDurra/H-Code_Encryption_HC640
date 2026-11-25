@@ -1,7 +1,10 @@
 //! HC640 message container and renderers.
 //!
-//! Binary (v6):
-//!   version (1) || kdf (1) || [kdf params] || nonce (24) || ciphertext || tag (16)
+//! Binary (v7):
+//!   version (1) || kdf (1) || [kdf params] || nonce (24) || suite (1) || ciphertext || tag(s)
+//!
+//!   suite = 1  XHC640-Poly1305                                  (16-byte tag)
+//!   suite = 2  cascade: XChaCha20-Poly1305 then XHC640-Poly1305 (2 x 16-byte tags, default)
 //!
 //! Plaintext inside the ciphertext:
 //!   0x00 || message                                (unsigned)
@@ -15,10 +18,9 @@
 //!   kdf = 1  Argon2id password key: m_cost KiB (u32 BE) || t_cost (u32 BE) || lanes (1) || salt (16)
 //!   kdf = 2  post-quantum public key (hybrid ML-KEM-1024 + X25519): eph_x25519 (32) || mlkem_ct (1568)
 //!
-//! Encryption: XHC640-Poly1305 AEAD (see `aead.rs`), with the header (everything before the
-//! ciphertext, including KDF params and nonce) as associated data. The tag is checked in
-//! constant time *before* anything is decrypted.
-//!   aead_key = HMAC-SHA256(master, "HC640 v6 aead")
+//! Encryption: the chosen suite (see `suite.rs`), with the header (everything before the
+//! ciphertext, including KDF params, nonce and suite byte) as associated data. Every tag is
+//! checked in constant time *before* its layer decrypts.
 //!
 //! Then the binary is rendered as:
 //!   text   — "HC640:"  followed by hieroglyphs (default; 9.14 bits per glyph, 4 UTF-8 bytes each)
@@ -27,19 +29,17 @@
 //!   html   — a standalone page showing the glyph text large (view / print)
 //! Encodings are public and reversible. They carry the ciphertext; they add no security.
 
-use crate::aead::{self, NONCE_LEN as NONCE, TAG_LEN as TAG};
+use crate::aead::{NONCE_LEN as NONCE, TAG_LEN as TAG};
+use crate::suite::{self, Suite};
 use crate::cipher::KEY;
 use crate::glyph::{self, Symbol};
 use crate::pq;
 use argon2::{Algorithm, Argon2, Params, Version};
-use hmac::{Hmac, Mac};
-use sha2::Sha256;
 
-type HmacSha256 = Hmac<Sha256>;
 
 pub const MAGIC: &str = "HC640:";
 pub const MAGIC_ASCII: &str = "HC640A:";
-pub const VERSION: u8 = 6; // v6: XHC640-Poly1305 AEAD, ML-KEM-1024
+pub const VERSION: u8 = 7; // v7: suite byte, cascade default
 pub const SALT: usize = 16;
 
 const KDF_RAW: u8 = 0;
@@ -93,16 +93,6 @@ pub enum KeyKind {
     PublicKey,
 }
 
-fn hmac(key: &[u8], data: &[u8]) -> HmacSha256 {
-    let mut m = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
-    m.update(data);
-    m
-}
-
-fn aead_key(master: &[u8; KEY]) -> [u8; KEY] {
-    hmac(master, b"HC640 v6 aead").finalize().into_bytes().into()
-}
-
 pub fn password_to_key(password: &[u8], salt: &[u8; SALT], p: KdfParams) -> Result<[u8; KEY], String> {
     let params = Params::new(p.m_cost_kib, p.t_cost, p.lanes as u32, Some(KEY))
         .map_err(|e| format!("bad Argon2id parameters: {e}"))?;
@@ -134,7 +124,20 @@ pub fn seal(
     seal_signed(secret, nonce, salt, kdf, plaintext, None)
 }
 
+/// Seal with the default suite (cascade).
 pub fn seal_signed(
+    secret: Secret,
+    nonce: &[u8; NONCE],
+    salt: &[u8; SALT],
+    kdf: KdfParams,
+    plaintext: &[u8],
+    signer: Option<&pq::SecretKey>,
+) -> Result<Vec<Symbol>, String> {
+    seal_with(Suite::Cascade, secret, nonce, salt, kdf, plaintext, signer)
+}
+
+pub fn seal_with(
+    suite: Suite,
     secret: Secret,
     nonce: &[u8; NONCE],
     salt: &[u8; SALT],
@@ -165,6 +168,7 @@ pub fn seal_signed(
         Secret::Identity(_) => return Err("encrypt to a public key, not with a secret key".into()),
     };
     msg.extend_from_slice(nonce);
+    msg.push(suite as u8);
     let body = msg.len();
     match signer {
         None => msg.push(0),
@@ -176,9 +180,9 @@ pub fn seal_signed(
         }
     }
     msg.extend_from_slice(plaintext);
-    let (header, payload) = msg.split_at_mut(body);
-    let tag = aead::seal(&aead_key(&master), nonce, header, payload)?;
-    msg.extend_from_slice(&tag);
+    let payload = msg.split_off(body);
+    let sealed = suite::seal(suite, &master, nonce, &msg, payload)?;
+    msg.extend_from_slice(&sealed);
     Ok(glyph::bytes_to_symbols(&msg))
 }
 
@@ -237,13 +241,13 @@ pub fn open_verified(secret: Secret, syms: &[Symbol], from: Option<&pq::PublicKe
         (KDF_HYBRID_PQ, _) => return Err("this message was encrypted to a public key; use --identity".into()),
         (k, _) => return Err(format!("unknown key type {k}")),
     };
-    if msg.len() < header + NONCE + TAG {
+    if msg.len() < header + NONCE + 1 + TAG {
         return Err("message too short".into());
     }
-    let tag: [u8; TAG] = msg.split_off(msg.len() - TAG).try_into().unwrap();
     let nonce: [u8; NONCE] = msg[header..header + NONCE].try_into().unwrap();
-    let mut pt = msg.split_off(header + NONCE);
-    aead::open(&aead_key(&master), &nonce, &msg, &mut pt, &tag).map_err(|_| AUTH_FAIL)?;
+    let suite = Suite::from_byte(msg[header + NONCE])?;
+    let sealed = msg.split_off(header + NONCE + 1);
+    let mut pt = suite::open(suite, &master, &nonce, &msg, sealed).map_err(|_| AUTH_FAIL)?;
     // `msg` is now exactly the envelope header that was signed.
     match pt.first() {
         Some(0) => {
@@ -406,23 +410,18 @@ mod tests {
         let syms = seal_signed(Secret::Recipient(&bob.public()), &N, &S, FAST, b"for Bob only", Some(&alice)).unwrap();
         // Bob extracts the raw plaintext payload (flag + sig block + message) and re-wraps it.
         let mut raw = glyph::symbols_to_bytes(&syms).unwrap();
-        let header_len = 2 + pq::HEADER_LEN + NONCE;
+        let header_len = 2 + pq::HEADER_LEN + NONCE + 1;
         let master = pq::decapsulate(&bob, &raw[2..2 + pq::HEADER_LEN]).unwrap();
-        let tag_at = raw.len() - TAG;
-        let tag: [u8; TAG] = raw[tag_at..].try_into().unwrap();
-        let (hdr_bytes, rest) = raw.split_at_mut(header_len);
-        aead::open(&aead_key(&master), &N, hdr_bytes, &mut rest[..tag_at - header_len], &tag).unwrap();
-        let payload = raw[header_len..tag_at].to_vec();
+        let sealed = raw.split_off(header_len);
+        let payload = suite::open(Suite::Cascade, &master, &N, &raw, sealed).unwrap();
 
         let mut fwd = vec![VERSION, KDF_HYBRID_PQ];
         let (hdr, m2) = pq::encapsulate(&carol.public()).unwrap();
         fwd.extend_from_slice(&hdr);
         fwd.extend_from_slice(&N);
-        let body = fwd.len();
-        fwd.extend_from_slice(&payload);
-        let (h2, p2) = fwd.split_at_mut(body);
-        let tag = aead::seal(&aead_key(&m2), &N, h2, p2).unwrap();
-        fwd.extend_from_slice(&tag);
+        fwd.push(Suite::Cascade as u8);
+        let sealed2 = suite::seal(Suite::Cascade, &m2, &N, &fwd, payload).unwrap();
+        fwd.extend_from_slice(&sealed2);
         let fwd = glyph::bytes_to_symbols(&fwd);
 
         let err = open_verified(Secret::Identity(&carol), &fwd, Some(&alice.public())).unwrap_err();
@@ -443,6 +442,19 @@ mod tests {
             let bad: String = chars.into_iter().collect();
             assert!(parse(&bad).map(|s| open(Secret::Key(&key), &s)).map_or(true, |r| r.is_err()));
         }
+    }
+
+    #[test]
+    fn both_suites_through_full_format() {
+        let key = [6u8; 32];
+        for suite in [Suite::Hc640, Suite::Cascade] {
+            let syms = seal_with(suite, Secret::Key(&key), &N, &S, FAST, b"Hallelujah", None).unwrap();
+            assert_eq!(open(Secret::Key(&key), &syms).unwrap(), b"Hallelujah");
+        }
+        // Downgrade attempt: flip the suite byte from cascade (2) to hc640 (1) -> rejected (suite is in the AAD)
+        let mut raw = glyph::symbols_to_bytes(&seal_key(&key, b"x")).unwrap();
+        raw[2 + NONCE] = Suite::Hc640 as u8;
+        assert!(open(Secret::Key(&key), &glyph::bytes_to_symbols(&raw)).is_err());
     }
 
     #[test]
