@@ -38,7 +38,7 @@ PAIRING (hotel key cards: a fresh spoken challenge every time, with a duress ans
         duress answer. Both look identical; only the challenger's screen shows the difference.
   --duress-passphrase-file PATH   set the duress passphrase from a file (pair create/accept)
   hc640 encrypt <SECRET> [--sign YOU.sec] [--style text|ascii|html]
-                                        [--suite cascade|hc640]   stdin -> stdout
+                                        [--suite cascade-v4|hc640v4|cascade|hc640]   stdin -> stdout
   hc640 decrypt <SECRET> [--from THEM.pub] [--out FILE]         stdin -> stdout (or FILE)
 
 LARGE FILES:
@@ -49,7 +49,9 @@ LARGE FILES:
                           exits non-zero, discard what it wrote.
 
 CIPHER SUITE (encrypt; decrypt reads it from the message):
-  --suite cascade         XChaCha20-Poly1305 + XHC640-Poly1305, independent keys (default)
+  --suite cascade-v4      XChaCha20-Poly1305 + HC640v4-Poly1305, independent keys (default)
+  --suite hc640v4         HC640v4-Poly1305 only (ARX stream cipher)
+  --suite cascade         XChaCha20-Poly1305 + XHC640-Poly1305 (HC640 v3 block cipher)
   --suite hc640           XHC640-Poly1305 only
 
 KEY-FILE PASSPHRASE (for protected .sec files; otherwise you are prompted):
@@ -339,7 +341,7 @@ fn main() {
     let mut style = Style::Text;
     let mut binary = false;
     let mut out_path: Option<String> = None;
-    let mut suite = Suite::Cascade;
+    let mut suite = hc640::suite::DEFAULT;
     let mut it = args.iter().skip(1);
     while let Some(a) = it.next() {
         let mut val = || it.next().unwrap_or_else(|| die(&format!("{a} needs a value"))).clone();
@@ -406,9 +408,11 @@ fn main() {
             }
             "--suite" => {
                 suite = match val().as_str() {
+                    "cascade-v4" => Suite::CascadeV4,
+                    "hc640v4" => Suite::V4,
                     "cascade" => Suite::Cascade,
                     "hc640" => Suite::Hc640,
-                    s => die(&format!("unknown suite {s} (cascade or hc640)")),
+                    s => die(&format!("unknown suite {s} (cascade-v4, hc640v4, cascade or hc640)")),
                 };
                 None
             }

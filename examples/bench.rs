@@ -30,6 +30,28 @@ fn main() {
         println!("{:<14} {:>22.1} {:>22.1} {:>14.1}   (XChaCha {:.0}x faster than HC640)", format!("{size} B"), h, x, cs, x / h);
     }
 
+    // Raw keystream: HC640 v4 vs ChaCha20
+    {
+        use chacha20::cipher::{KeyIvInit, StreamCipher};
+        let mut buf = vec![0u8; 16 << 20];
+        let v = mbps(buf.len() * 4, || for _ in 0..4 { hc640::v4::xor_keystream(&key, &nonce, 1, &mut buf); });
+        let mut c = chacha20::XChaCha20::new(&key.into(), &nonce.into());
+        let x = mbps(buf.len() * 4, || for _ in 0..4 { c.apply_keystream(&mut buf); });
+        println!("\nraw keystream, 16 MiB: HC640 v4 {v:.0} MB/s | XChaCha20 {x:.0} MB/s");
+    }
+
+    // HC640 v4 (ARX) vs XChaCha20-Poly1305
+    println!("\n{:<14} {:>22} {:>24}", "message size", "HC640v4-Poly1305 MB/s", "XChaCha20-Poly1305 MB/s");
+    for (size, reps) in [(64usize, 50_000usize), (1024, 20_000), (64 << 10, 500), (16 << 20, 3)] {
+        let mut buf = vec![0u8; size];
+        let v = mbps(size * reps, || for _ in 0..reps { std::hint::black_box(hc640::v4::seal(&key, &nonce, b"", &mut buf)); });
+        let c = XChaCha20Poly1305::new(&key.into());
+        let x = mbps(size * reps, || for _ in 0..reps {
+            std::hint::black_box(c.encrypt_inout_detached(&nonce.into(), b"", (&mut buf[..]).into()).unwrap());
+        });
+        println!("{:<14} {:>22.1} {:>24.1}   (v4 / XChaCha = {:.2}x)", format!("{size} B"), v, x, v / x);
+    }
+
     // Raw block throughput: 8-block portable path vs the 16-block wide path (portable and AVX2).
     {
         let c = Hc640::new(&key);

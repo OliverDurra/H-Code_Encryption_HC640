@@ -1,6 +1,7 @@
 # HC640 cryptanalysis log
 
-> The current cipher is **v3** (round 5 below). Rounds 1–4 analysed v1/v2 and are kept as history.
+> Current ciphers: **v4** (ARX stream cipher, default, round 6) and **v3** (SPN block cipher, round 5).
+> Rounds 1–4 analysed v1/v2 and are kept as history.
 
 Run it yourself: `cargo run --release --example cryptanalysis` (about 5 minutes on 4 cores).
 
@@ -155,6 +156,38 @@ minimum: UNSAT one below, and a witness trail at the value.
   and less "original". Originality isn't a security property.
 - **Weaker over 2 rounds, stronger over 4.** v3's branch number is lower (5 vs 8), but its 4-round
   bound is higher (25 vs 17). 4-round blocks are what matter for the overall bound.
+
+## Round 6: HC640 v4 (ARX stream cipher) (raw: `arx-cryptanalysis-v4-raw.txt`)
+
+Run: `cargo run --release --example arx_analysis` (about 20 seconds).
+
+v4 isn't an SPN, so active-S-box bounds don't apply. ARX ciphers are analysed with differential
+**bias** distinguishers, the first step of every published ChaCha attack. The test flips one nonce bit
+and counts, for each output bit, how often it flips over 2^20 random keys and nonces; random would be 50%.
+The identical test runs on a reference ChaCha, checked against the `chacha20` crate, as a yardstick.
+
+| Rounds | HC640 v4 max \|z\| | ChaCha max \|z\| |
+|---|---|---|
+| 1 | 1024 (biased) | 1024 (biased) |
+| 2 | 1024 (biased) | 1024 (biased) |
+| 3 | 774 (biased) | 197 (biased) |
+| 4 | 3.9 (random) | 3.7 (random) |
+| 5 | 4.0 (random) | 3.9 (random) |
+
+- **Diffusion:** every nonce bit reaches all 1,024 output bits after 2 rounds.
+- **Keystream statistics** (64 MiB, full rounds): monobit, byte χ² and pair χ² all pass.
+- **The core is BLAKE2b's.** The test `g_and_rounds_are_blake2b` computes BLAKE2b-512("") with v4's
+  code and matches the `blake2` crate, so the G function and round structure are exactly BLAKE2b's.
+
+**Reading it honestly:**
+- This test breaks 3 rounds of both ciphers. v4's 3-round bias is stronger (774 vs 197), so v4
+  diffuses slightly more slowly per round, consistent with its 64-bit words.
+- The best published attacks on ChaCha reach **7 rounds**, about 4 more than this test. Assume the same
+  gap for v4: real attacks might reach about 7–8 of its 16 rounds. That's a thinner margin than
+  ChaCha20's (7 of 20), but comparable to ChaCha12, which many cryptographers consider sufficient.
+- If more margin is wanted, 20 rounds costs about 20% of v4's speed. That's a one-constant change,
+  but it changes every v4 ciphertext.
+- v4 is protected in the default `cascade-v4` by XChaCha20, so a break in v4 alone doesn't expose data.
 
 ## What this does NOT prove
 

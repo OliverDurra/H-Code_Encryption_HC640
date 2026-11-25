@@ -10,7 +10,7 @@ fuzz_target!(|data: &[u8]| {
     }
     let master: [u8; 32] = data[..32].try_into().unwrap();
     let nonce: [u8; 24] = data[32..56].try_into().unwrap();
-    let s = if data[56] & 1 == 0 { Suite::Hc640 } else { Suite::Cascade };
+    let s = [Suite::Hc640, Suite::Cascade, Suite::V4, Suite::CascadeV4][(data[56] & 3) as usize];
     let flip = data[57] as usize;
     let body = &data[58..];
     let _ = suite::open(s, &master, &nonce, b"aad", body.to_vec());

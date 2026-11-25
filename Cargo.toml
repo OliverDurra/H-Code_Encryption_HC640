@@ -28,6 +28,8 @@ opt-level = 3
 opt-level = 3
 
 [dev-dependencies]
+blake2 = "0.10"
+chacha20 = "0.10"
 hex = "0.4.3"
 ml-kem = { version = "0.3", features = ["hazmat"] }
 serde = { version = "1.0.229", features = ["derive"] }

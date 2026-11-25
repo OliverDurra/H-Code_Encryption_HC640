@@ -271,7 +271,7 @@ mod tests {
 
     #[test]
     fn roundtrip_across_chunk_boundaries() {
-        for suite in [Suite::Cascade, Suite::Hc640] {
+        for suite in [Suite::Cascade, Suite::Hc640, Suite::V4, Suite::CascadeV4] {
             for len in [0usize, 1, 1023, 1024, 1025, 2048, 5000, 10 * 1024] {
                 let data: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
                 let s = enc(&data, suite, None);

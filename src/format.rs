@@ -141,7 +141,7 @@ pub fn seal(
     seal_signed(secret, nonce, salt, kdf, plaintext, None)
 }
 
-/// Seal with the default suite (cascade).
+/// Seal with the default suite (cascade-v4).
 pub fn seal_signed(
     secret: Secret,
     nonce: &[u8; NONCE],
@@ -150,7 +150,7 @@ pub fn seal_signed(
     plaintext: &[u8],
     signer: Option<&pq::SecretKey>,
 ) -> Result<Vec<Symbol>, String> {
-    seal_with(Suite::Cascade, secret, nonce, salt, kdf, plaintext, signer)
+    seal_with(crate::suite::DEFAULT, secret, nonce, salt, kdf, plaintext, signer)
 }
 
 /// The key-setup block shared by messages and streams: kdf byte || params, and the master key.
@@ -545,14 +545,14 @@ mod tests {
         let header_len = 2 + pq::HEADER_LEN + NONCE + 1;
         let master = pq::decapsulate(&bob, &raw[2..2 + pq::HEADER_LEN]).unwrap();
         let sealed = raw.split_off(header_len);
-        let payload = suite::open(Suite::Cascade, &master, &N, &raw, sealed).unwrap();
+        let payload = suite::open(crate::suite::DEFAULT, &master, &N, &raw, sealed).unwrap();
 
         let mut fwd = vec![VERSION, KDF_HYBRID_PQ];
         let (hdr, m2) = pq::encapsulate(&carol.public()).unwrap();
         fwd.extend_from_slice(&hdr);
         fwd.extend_from_slice(&N);
-        fwd.push(Suite::Cascade as u8);
-        let sealed2 = suite::seal(Suite::Cascade, &m2, &N, &fwd, payload).unwrap();
+        fwd.push(crate::suite::DEFAULT as u8);
+        let sealed2 = suite::seal(crate::suite::DEFAULT, &m2, &N, &fwd, payload).unwrap();
         fwd.extend_from_slice(&sealed2);
         let fwd = glyph::bytes_to_symbols(&fwd);
 
@@ -579,14 +579,17 @@ mod tests {
     #[test]
     fn both_suites_through_full_format() {
         let key = [6u8; 32];
-        for suite in [Suite::Hc640, Suite::Cascade] {
+        for suite in [Suite::Hc640, Suite::Cascade, Suite::V4, Suite::CascadeV4] {
             let syms = seal_with(suite, Secret::Key(&key), &N, &S, FAST, b"Hallelujah", None).unwrap();
             assert_eq!(open(Secret::Key(&key), &syms).unwrap(), b"Hallelujah");
         }
-        // Downgrade attempt: flip the suite byte from cascade (2) to hc640 (1) -> rejected (suite is in the AAD)
-        let mut raw = glyph::symbols_to_bytes(&seal_key(&key, b"x")).unwrap();
-        raw[2 + NONCE] = Suite::Hc640 as u8;
-        assert!(open(Secret::Key(&key), &glyph::bytes_to_symbols(&raw)).is_err());
+        // Downgrade attempts: relabel the default cascade-v4 message as any other suite -> rejected
+        // (the suite byte is in the AAD).
+        for other in [Suite::Hc640, Suite::Cascade, Suite::V4] {
+            let mut raw = glyph::symbols_to_bytes(&seal_key(&key, b"x")).unwrap();
+            raw[2 + NONCE] = other as u8;
+            assert!(open(Secret::Key(&key), &glyph::bytes_to_symbols(&raw)).is_err());
+        }
     }
 
     #[test]
@@ -632,7 +635,7 @@ mod tests {
             let file_key = kdf_open(&raw[1..hl], Secret::Identity(&bob)).unwrap();
             let header = raw[..hl + NONCE + 1].to_vec();
             let mut fake = header.clone();
-            let sealed = suite::seal(Suite::Cascade, &file_key, &N, &header, [&[0u8][..], b"pay Bob"].concat()).unwrap();
+            let sealed = suite::seal(crate::suite::DEFAULT, &file_key, &N, &header, [&[0u8][..], b"pay Bob"].concat()).unwrap();
             fake.extend_from_slice(&sealed);
             glyph::bytes_to_symbols(&fake)
         };

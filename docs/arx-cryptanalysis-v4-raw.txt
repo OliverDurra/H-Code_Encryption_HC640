@@ -1,0 +1,24 @@
+reference ChaCha20 matches the chacha20 crate (block 0)
+
+== Differential bias distinguisher: flip 1 nonce bit, 2^20 samples per input bit ==
+round | HC640 v4 max |z|        | ChaCha max |z|          
+   1  |    1024.0  BIASED       |    1024.0  BIASED      
+   2  |    1024.0  BIASED       |    1024.0  BIASED      
+   3  |     774.3  BIASED       |     196.8  BIASED      
+   4  |       3.9  random       |       3.7  random      
+   5  |       4.0  random       |       3.9  random      
+
+== Diffusion: rounds until each nonce bit flips every output bit sometimes (1024 samples) ==
+  1 rounds: 768 / 1024 output bits reachable
+  2 rounds: 1024 / 1024 output bits reachable
+  3 rounds: 1024 / 1024 output bits reachable
+  4 rounds: 1024 / 1024 output bits reachable
+  5 rounds: 1024 / 1024 output bits reachable
+  6 rounds: 1024 / 1024 output bits reachable
+
+== Keystream statistics, full 16 rounds (64 MiB, all-zero key and nonce) ==
+monobit z -0.23 (|z| < 4 ok) | byte chi2 275 (ok 180..340) | pair chi2 66014 (ok 64100..67000)
+
+== Summary ==
+bias distinguisher reaches: HC640 v4 3 of 16 rounds | ChaCha 3 of 20 rounds (same test)
+HC640 v4 margin vs this test: 13 rounds | ChaCha20: 17 rounds

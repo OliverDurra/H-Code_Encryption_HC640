@@ -18,14 +18,14 @@ messages. Output can be HC640's own 640-hieroglyph alphabet, or plain ASCII.
   data
    → sign            ML-DSA-65 + Ed25519        (who sent it; both must verify)
    → key exchange    ML-KEM-1024 + X25519       (post-quantum, NIST category 5; both must break)
-   → encrypt         XChaCha20-Poly1305  +  XHC640-Poly1305   (two ciphers, independent keys)
+   → encrypt         XChaCha20-Poly1305  +  HC640v4-Poly1305   (two ciphers, independent keys)
    → output          640 hieroglyphs  |  ASCII  |  binary stream for large files
 ```
 
 | Feature | What it gives you |
 |---|---|
 | Post-quantum hybrid | ML-KEM-1024 and ML-DSA-65 (NIST FIPS 203/204), each paired with a classical algorithm |
-| Cipher cascade | XChaCha20-Poly1305 inside HC640's own XHC640-Poly1305; both must be broken |
+| Cipher cascade | XChaCha20-Poly1305 inside HC640's own HC640v4-Poly1305; both must be broken |
 | Spoken fingerprints | `idea · able · design · steel …`: read keys aloud instead of comparing hex |
 | Challenge and countersign | Verify that someone's key is really theirs, on a call |
 | Pairing and duress | A fresh challenge phrase every call, plus a duress answer that silently signals coercion |
@@ -41,12 +41,12 @@ and it uses XChaCha20 inside.
 |---|---|---|
 | Gets the key to the other person | no (needs something else) | yes, post-quantum (ML-KEM-1024 + X25519) |
 | Proves who sent it | no | yes (ML-DSA-65 + Ed25519) |
-| Ciphers protecting the data | one | two (XChaCha20 + HC640) |
+| Ciphers protecting the data | one | two (XChaCha20 + HC640 v4) |
 | Checks you have the right person's key | no | spoken fingerprints, challenge/countersign |
 | Duress signal, forward secrecy | no | yes |
 | Several recipients, large files, passwords | no | yes |
-| Speed | ~1 GB/s | ~75–90 MB/s with AVX2 (HC640's cipher is the bottleneck) |
-| Track record | 15+ years; WireGuard, TLS, Signal | new; not yet audited |
+| Speed | ~1 GB/s | HC640 v4 alone ~1–1.9 GB/s (faster than XChaCha20); the default cascade runs both, ~300–700 MB/s |
+| Track record | 15+ years; WireGuard, TLS, Signal | v4's core is BLAKE2b's permutation (2012+); the construction is new and not yet audited |
 
 ### Assurance so far
 
@@ -83,8 +83,9 @@ A one-page summary is in [docs/OVERVIEW.md](docs/OVERVIEW.md). The sections belo
 | Linear layer (v3) | byte permutation `i ← 5i mod 16`, then MixColumns: the MDS matrix circ(2,3,1,1) per 4-byte column. Wide-trail: branch number 5, ≥ 25 active S-boxes per 4 rounds (both proven) |
 | Implementation | the whole cipher runs on the bitsliced state; blocks are transposed once per encryption. 16 blocks per pass on 256-bit lanes, compiled for AVX2 and chosen at runtime (portable fallback, identical output). A 32-block AVX-512 path is opt-in (`HC640_AVX512=1`) |
 | Key schedule | 256-bit Feistel; round function = 2 key-less HC640 rounds + constant |
-| AEAD | **XHC640-Poly1305**: 24-byte random-safe nonce, 16-byte tag, associated data. Spec: [docs/SPEC.md](docs/SPEC.md) |
-| Suites | `cascade` (default): XChaCha20-Poly1305 then XHC640-Poly1305, keys from HMAC-SHA256(master, label), both tags must verify. `hc640`: XHC640-Poly1305 only. The suite byte is authenticated, so it can't be downgraded. |
+| AEAD (v4, default) | **HC640v4-Poly1305**: ARX stream cipher (BLAKE2b's permutation in ChaCha's keystream construction, 16 rounds, 1024-bit state, native 192-bit nonce) + Poly1305. Spec: [docs/SPEC-v4.md](docs/SPEC-v4.md) |
+| AEAD (v3) | **XHC640-Poly1305**: the v3 block cipher in the XChaCha20-Poly1305 construction. Spec: [docs/SPEC.md](docs/SPEC.md) |
+| Suites | `cascade-v4` (default): XChaCha20-Poly1305 then HC640v4-Poly1305. `hc640v4`: v4 alone. `cascade`: XChaCha20 then XHC640 (v3). `hc640`: v3 alone. Cascade keys come from HMAC-SHA256(master, label) and both tags must verify. The suite byte is authenticated, so it can't be downgraded. (Key files, pairing records and epoch secrets stay on the v3 cascade.) |
 | Password keys | Argon2id, 64 MiB, 3 passes, random 16-byte salt; params stored in the message |
 | Key files | `.sec` protected by passphrase: Argon2id + cascade AEAD, params/salt/nonce authenticated, weak params refused (< 19 MiB or < 2 passes); secrets wiped from memory on drop (best effort) |
 | Public keys | Hybrid ML-KEM-1024 (FIPS 203) + X25519, secrets combined with HMAC-SHA256 |
@@ -287,7 +288,24 @@ goes to stdout as each chunk verifies. That's needed for piping, but if `decrypt
 what it wrote. `decrypt` detects streams automatically. Glyph and ASCII text stay for messages: for big
 files they'd be 1.3–2.6× larger.
 
-## XHC640-Poly1305 vs XChaCha20-Poly1305
+## HC640v4-Poly1305 vs XChaCha20-Poly1305
+
+HC640 v4 is an add-rotate-XOR stream cipher: BLAKE2b's permutation (proven identical by a test against
+the `blake2` crate) in ChaCha's keystream construction, with a hand-written AVX2 path. Measured here:
+
+| Message | HC640v4-Poly1305 | XChaCha20-Poly1305 | v4 / XChaCha |
+|---|---|---|---|
+| 64 B | 42 MB/s | 37 MB/s | 1.12× |
+| 1 KiB | 534 MB/s | 448 MB/s | 1.19× |
+| 64 KiB | 1,936 MB/s | 1,318 MB/s | **1.47×** |
+| 16 MiB | 1,046 MB/s | 804 MB/s | 1.30× |
+| raw keystream | 1,801 MB/s | 1,717 MB/s | 1.05× |
+
+It does less work per byte: 16 rounds of 64-bit ARX per 128 bytes, against ChaCha20's 20 rounds of
+32-bit ARX per 64 bytes. The default `cascade-v4` runs XChaCha20 **and** v4, so it's slower than either
+alone: about 310 MB/s for a 256 MiB stream through the CLI, against 67 MB/s with the v3 cascade.
+
+## XHC640-Poly1305 (v3 block cipher) vs XChaCha20-Poly1305
 
 Measured on this machine (`cargo run --release --example bench`):
 
