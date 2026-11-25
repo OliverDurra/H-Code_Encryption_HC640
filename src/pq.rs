@@ -350,6 +350,12 @@ impl PublicKey {
         if b.len() != want {
             return Err("public key has wrong length".into());
         }
+        let x: [u8; X_LEN] = b[..X_LEN].try_into().unwrap();
+        // Reject low-order X25519 points (all-zero shared secret for every scalar). Found by the
+        // Wycheproof X25519 vectors: such keys used to load and only failed at encryption time.
+        if x25519([0x5Au8; 32], x) == [0u8; 32] {
+            return Err("invalid X25519 public key (low-order point)".into());
+        }
         let ek = b[X_LEN..X_LEN + EK_LEN].to_vec();
         EncapsulationKey::<MlKem1024>::new_from_slice(&ek).map_err(|_| "invalid ML-KEM public key")?;
         let verify = v2.then(|| {

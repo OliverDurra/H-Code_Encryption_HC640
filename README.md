@@ -224,10 +224,17 @@ The first 60-second run found two real bugs, both fixed with regression tests an
 A second run of ~18.6 million executions (150 s per target) found nothing more. That's a smoke test, not a
 guarantee: serious projects fuzz continuously for days, as OSS-Fuzz does.
 
+## Test vectors
+
+`tests/kat.rs` checks every standard primitive HC640 uses against published vectors: 2,044 Wycheproof
+cases (X25519, XChaCha20-Poly1305, ML-KEM-1024 keygen/encaps/decaps, Ed25519, ML-DSA-65 sign/verify,
+HMAC-SHA256) plus RFC/FIPS vectors for SHA-256, X25519, Poly1305, Argon2id and Ed25519. It also checks
+HC640's own policy on the hostile cases. That found one gap, now fixed: `.pub` files with a low-order
+X25519 key used to load, and only failed at encryption time. Sources and SHA-256s: `tests/vectors/README.md`.
+
 ## Known gaps (from comparing with DataLock)
 
 - Whole message is held in memory (no chunked streaming).
 - One recipient per message.
-- No Wycheproof vectors yet.
 - No hardware key storage (DataLock has PKCS#11; TPM is a design target there too).
 - Memory wiping is best effort: copies the compiler or OS makes (swap, registers) aren't covered.
