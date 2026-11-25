@@ -50,6 +50,11 @@ pub fn symbols_to_bytes(syms: &[Symbol]) -> Result<Vec<u8>, String> {
         return Err(format!("glyph count {} is not a positive multiple of 7", syms.len()));
     }
     let mut buf = Vec::with_capacity(syms.len() / GROUP_SYMS * GROUP_BYTES);
+    // Reject out-of-range symbols: otherwise two different symbol sequences could decode to the
+    // same bytes (found by fuzzing).
+    if let Some(bad) = syms.iter().find(|s| s.0 as u32 >= GLYPHS) {
+        return Err(format!("invalid glyph index {}", bad.0));
+    }
     for g in syms.chunks(GROUP_SYMS) {
         let n = g.iter().fold(0u128, |n, s| n * GLYPHS as u128 + s.0 as u128);
         let n = u64::try_from(n).map_err(|_| "invalid glyph group (value out of range)")?;
@@ -83,6 +88,10 @@ mod tests {
             let syms = bytes_to_symbols(&data);
             assert_eq!(symbols_to_bytes(&syms).unwrap(), data);
         }
+        // Regression (found by fuzzing): out-of-range glyph values must be rejected, not folded in.
+        let mut syms = bytes_to_symbols(b"hello!!");
+        syms[4] = Symbol(syms[4].0 + 640);
+        assert!(symbols_to_bytes(&syms).is_err());
         let ff = vec![0xFFu8; 7];
         assert_eq!(symbols_to_bytes(&bytes_to_symbols(&ff)).unwrap(), ff);
     }

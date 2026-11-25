@@ -34,7 +34,9 @@ pub fn word(glyph: u16) -> &'static str {
 /// Look up a word, or any unique prefix of at least 4 letters (case-insensitive).
 pub fn glyph_of(word: &str) -> Option<u16> {
     let w = word.trim().to_ascii_lowercase();
-    if w.len() < 4 {
+    // All HC640 words are ASCII; rejecting anything else also keeps the byte slicing below on
+    // char boundaries (fuzzing found a panic on input like "abc\u{20ac}").
+    if w.len() < 4 || !w.is_ascii() {
         return None;
     }
     words().iter().position(|x| x.starts_with(&w[..4]) && (w.len() == 4 || *x == w)).map(|i| i as u16)
@@ -140,6 +142,9 @@ mod tests {
             assert_eq!(glyph_of(&w[..4].to_uppercase()), Some(i as u16));
         }
         assert_eq!(glyph_of("zzzz"), None);
+        // Regression (found by fuzzing): non-ASCII at byte 4 used to panic.
+        assert_eq!(glyph_of("abc\u{20ac}"), None);
+        assert_eq!(glyph_of("\u{20ac}\u{20ac}"), None);
         assert_eq!(glyph_of("ab"), None);
     }
 

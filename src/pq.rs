@@ -94,6 +94,45 @@ impl Drop for SecretKey {
     }
 }
 
+const PROTECTED_HEAD: usize = 4 + 4 + 1 + 16 + 24 + 1;
+
+/// The parsed (not yet decrypted) parts of a protected key file. Split out so the parser can be
+/// fuzzed without paying for Argon2id on every input.
+pub struct ProtectedParts {
+    pub kdf: crate::format::KdfParams,
+    pub salt: [u8; 16],
+    pub nonce: [u8; 24],
+    pub suite: crate::suite::Suite,
+    pub raw: Vec<u8>,
+}
+
+pub fn parse_protected(text: &str) -> Result<ProtectedParts, String> {
+    use base64::Engine;
+    let body = text.trim().strip_prefix(SEC_PREFIX_PROTECTED).ok_or("not a protected HC640 secret key")?;
+    let b = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body).map_err(|_| "corrupt key file")?;
+    if b.len() != PROTECTED_HEAD + SECRET_LEN + 32 {
+        return Err("corrupt key file (wrong length)".into());
+    }
+    let kdf = crate::format::KdfParams {
+        m_cost_kib: u32::from_be_bytes(b[0..4].try_into().unwrap()),
+        t_cost: u32::from_be_bytes(b[4..8].try_into().unwrap()),
+        lanes: b[8],
+    };
+    if kdf.m_cost_kib < MIN_KEYFILE_M_KIB || kdf.t_cost < MIN_KEYFILE_T || kdf.lanes == 0 {
+        return Err("key file uses dangerously weak passphrase hashing; refusing".into());
+    }
+    if kdf.m_cost_kib > (1 << 20) || kdf.t_cost > 16 || kdf.lanes > 16 {
+        return Err("key file asks for unreasonably expensive passphrase hashing; refusing".into());
+    }
+    Ok(ProtectedParts {
+        kdf,
+        salt: b[9..25].try_into().unwrap(),
+        nonce: b[25..49].try_into().unwrap(),
+        suite: crate::suite::Suite::from_byte(b[49])?,
+        raw: b,
+    })
+}
+
 /// True if this key-file text is passphrase-protected.
 pub fn is_protected(text: &str) -> bool {
     text.trim().starts_with(SEC_PREFIX_PROTECTED)
@@ -231,27 +270,9 @@ impl SecretKey {
 
     /// Opens a passphrase-protected key file.
     pub fn from_protected_text(text: &str, passphrase: &[u8]) -> Result<Self, String> {
-        use base64::Engine;
-        let body = text.trim().strip_prefix(SEC_PREFIX_PROTECTED).ok_or("not a protected HC640 secret key")?;
-        let b = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body).map_err(|_| "corrupt key file")?;
-        const HEAD: usize = 4 + 4 + 1 + 16 + 24 + 1;
-        if b.len() != HEAD + SECRET_LEN + 32 {
-            return Err("corrupt key file (wrong length)".into());
-        }
-        let kdf = crate::format::KdfParams {
-            m_cost_kib: u32::from_be_bytes(b[0..4].try_into().unwrap()),
-            t_cost: u32::from_be_bytes(b[4..8].try_into().unwrap()),
-            lanes: b[8],
-        };
-        if kdf.m_cost_kib < MIN_KEYFILE_M_KIB || kdf.t_cost < MIN_KEYFILE_T || kdf.lanes == 0 {
-            return Err("key file uses dangerously weak passphrase hashing; refusing".into());
-        }
-        if kdf.m_cost_kib > (1 << 20) || kdf.t_cost > 16 || kdf.lanes > 16 {
-            return Err("key file asks for unreasonably expensive passphrase hashing; refusing".into());
-        }
-        let salt: [u8; 16] = b[9..25].try_into().unwrap();
-        let nonce: [u8; 24] = b[25..49].try_into().unwrap();
-        let suite = crate::suite::Suite::from_byte(b[49])?;
+        let p = parse_protected(text)?;
+        let (kdf, salt, nonce, suite, b) = (p.kdf, p.salt, p.nonce, p.suite, p.raw);
+        const HEAD: usize = PROTECTED_HEAD;
         let mut wrap = crate::format::password_to_key(passphrase, &salt, kdf)?;
         let aad = [SEC_PREFIX_PROTECTED.as_bytes(), &b[..HEAD]].concat();
         let opened = crate::suite::open(suite, &wrap, &nonce, &aad, b[HEAD..].to_vec());

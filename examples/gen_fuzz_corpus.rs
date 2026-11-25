@@ -1,0 +1,55 @@
+//! Writes valid seed inputs for each fuzz target into fuzz/corpus/<target>/.
+//! Run: cargo run --release --example gen_fuzz_corpus
+use hc640::format::{self, KdfParams, Secret, Style};
+use hc640::{glyph, pairing, pq, suite};
+use std::fs;
+
+fn put(target: &str, name: &str, data: &[u8]) {
+    let dir = format!("fuzz/corpus/{target}");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(format!("{dir}/{name}"), data).unwrap();
+}
+
+fn main() {
+    let fast = KdfParams { m_cost_kib: 19 * 1024, t_cost: 2, lanes: 1 };
+    let key = [0x42u8; 32];
+    let alice = pq::SecretKey::generate();
+    let bob = pq::SecretKey::generate();
+    let n = [1u8; 24];
+    let s = [2u8; 16];
+    let msgs = vec![
+        ("key", format::seal(Secret::Key(&key), &n, &s, fast, b"hello").unwrap()),
+        ("key_empty", format::seal(Secret::Key(&key), &n, &s, fast, b"").unwrap()),
+        ("hc640_suite", format::seal_with(suite::Suite::Hc640, Secret::Key(&key), &n, &s, fast, b"single", None).unwrap()),
+        ("password", format::seal(Secret::Password(b"pw"), &n, &s, fast, b"pw msg").unwrap()),
+        ("pq", format::seal(Secret::Recipient(&bob.public()), &n, &s, fast, b"pq").unwrap()),
+        ("pq_signed", format::seal_signed(Secret::Recipient(&bob.public()), &n, &s, fast, b"signed", Some(&alice)).unwrap()),
+    ];
+    for (name, syms) in &msgs {
+        put("message_text", &format!("{name}_glyph"), format::render(syms, Style::Text).as_bytes());
+        put("message_text", &format!("{name}_ascii"), format::render(syms, Style::Ascii).as_bytes());
+        let bytes = glyph::symbols_to_bytes(syms).unwrap();
+        put("message_bytes", name, &bytes);
+        put("glyph_symbols", name, &bytes[..bytes.len().min(64)]);
+    }
+    put("public_key", "alice", alice.public().to_text().as_bytes());
+    put("public_key", "bob", bob.public().to_text().as_bytes());
+    put("secret_key", "plain", alice.to_text().as_bytes());
+    put("secret_key", "protected", alice.to_protected_text(b"passphrase", fast).unwrap().as_bytes());
+    let fa = alice.public().fingerprint().unwrap();
+    let fb = bob.public().fingerprint().unwrap();
+    let inv = pairing::Invite::new(fa, fb, 3600);
+    put("pairing", "invite", &inv.to_bytes());
+    let rec = pairing::Record { pair_id: inv.pair_id, secret: inv.secret, created: inv.created, expires: inv.expires, me: fa, peer: fb };
+    put("pairing", "record", pairing::save("x", &rec, &[7u8; 32], b"pw", fast).unwrap().as_bytes());
+    for (i, w) in ["able about above acid", "ABLE, ABOU, ABOV, ACID", "jazz · idea · steel · boost", "zebra", "abcd\u{20ac}"].iter().enumerate() {
+        put("words", &format!("w{i}"), w.as_bytes());
+    }
+    let mut a = vec![0u8; 32 + 24 + 16 + 1];
+    a.extend_from_slice(b"aadbody body body");
+    put("aead", "seed", &a);
+    let mut sb = vec![0u8; 32 + 24 + 2];
+    sb.extend_from_slice(b"some plaintext");
+    put("suite", "seed", &sb);
+    eprintln!("corpus written to fuzz/corpus/");
+}

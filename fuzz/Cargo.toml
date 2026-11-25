@@ -1,0 +1,83 @@
+[package]
+name = "hc640-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+hc640 = { path = ".." }
+
+# Keep the fuzz crate out of the main build.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "message_text"
+path = "fuzz_targets/message_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "message_bytes"
+path = "fuzz_targets/message_bytes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "glyph_symbols"
+path = "fuzz_targets/glyph_symbols.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "public_key"
+path = "fuzz_targets/public_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "secret_key"
+path = "fuzz_targets/secret_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "aead"
+path = "fuzz_targets/aead.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "suite"
+path = "fuzz_targets/suite.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pairing"
+path = "fuzz_targets/pairing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "words"
+path = "fuzz_targets/words.rs"
+test = false
+doc = false
+bench = false
+

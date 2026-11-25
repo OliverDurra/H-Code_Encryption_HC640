@@ -202,10 +202,32 @@ Measured on this machine (`cargo run --release --example bench`):
   The best attack found reaches 3 of 16 rounds, and single trails over 6+ rounds are provably out of reach.
   See [docs/CRYPTANALYSIS.md](docs/CRYPTANALYSIS.md).
 
+## Fuzzing
+
+Nine libFuzzer targets in `fuzz/` cover every parser of untrusted input: message text and raw message bytes,
+glyph decoding, public and secret key files (including the protected-file parser), the XHC640-Poly1305 and
+cascade AEADs, pairing invitations and records, and typed words. Besides "must not crash", the targets check
+properties: seal→open round-trips, a flipped byte is always rejected, a random tag is never accepted, a failed
+open leaves the buffer untouched, and anything that parses re-serialises identically.
+
+```sh
+cargo run --release --example gen_fuzz_corpus           # seed inputs (valid messages, keys, invites)
+cd fuzz && cargo +nightly fuzz run -O message_text corpus/message_text -- -max_total_time=600
+```
+
+The first 60-second run found two real bugs, both fixed with regression tests and kept in the corpus:
+1. **Crash on non-ASCII input:** typing a word like `abc€` into `verify`, `challenge` or `respond` panicked
+   (a byte slice fell inside a multi-byte character).
+2. **Glyph decoder malleability:** out-of-range glyph values were accepted, so two different glyph sequences
+   could decode to the same bytes. Pasted text couldn't trigger it, but any library caller could.
+
+A second run of ~18.6 million executions (150 s per target) found nothing more. That's a smoke test, not a
+guarantee: serious projects fuzz continuously for days, as OSS-Fuzz does.
+
 ## Known gaps (from comparing with DataLock)
 
 - Whole message is held in memory (no chunked streaming).
 - One recipient per message.
-- No Wycheproof vectors or fuzzing yet.
+- No Wycheproof vectors yet.
 - No hardware key storage (DataLock has PKCS#11; TPM is a design target there too).
 - Memory wiping is best effort: copies the compiler or OS makes (swap, registers) aren't covered.
