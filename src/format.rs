@@ -20,6 +20,8 @@
 //!   kdf = 3  multiple recipients: count (1..=64) || file_id (16) || count x stanza, where
 //!            stanza = eph_x25519 (32) || mlkem_ct (1568) || wrapped file key (64, cascade-sealed)
 //!            wrap_key_i = HMAC-SHA256(hybrid secret_i, "HC640 multi wrap v1" || file_id || count || i)
+//!   kdf = 4  forward-secret: to the recipient's short-lived epoch key: epoch_id (16) || eph_x25519 (32)
+//!            || mlkem_ct (1568). Unreadable once the recipient deletes that epoch's secret.
 //!
 //! Encryption: the chosen suite (see `suite.rs`), with the header (everything before the
 //! ciphertext, including KDF params, nonce and suite byte) as associated data. Every tag is
@@ -51,6 +53,7 @@ const KDF_RAW: u8 = 0;
 const KDF_ARGON2ID: u8 = 1;
 const KDF_HYBRID_PQ: u8 = 2;
 const KDF_MULTI: u8 = 3;
+const KDF_EPOCH: u8 = 4;
 pub const MAX_RECIPIENTS: usize = 64;
 const STANZA_LEN: usize = pq::HEADER_LEN + 32 + 2 * TAG;
 const ARGON_PARAMS_LEN: usize = 4 + 4 + 1 + SALT;
@@ -91,6 +94,10 @@ pub enum Secret<'a> {
     Recipient(&'a pq::PublicKey),
     /// Encrypt to several people at once (2..=64); each gets their own post-quantum stanza.
     Recipients(&'a [pq::PublicKey]),
+    /// Encrypt to someone's current epoch key (forward secrecy). The bundle must be verified first.
+    EpochRecipient(&'a crate::epoch::Bundle),
+    /// Decrypt with your identity plus every epoch key you still hold.
+    Keyring(&'a pq::SecretKey, &'a [crate::epoch::Held]),
     /// Decrypt with your post-quantum secret key.
     Identity(&'a pq::SecretKey),
 }
@@ -168,6 +175,13 @@ pub(crate) fn kdf_block(secret: Secret, salt: &[u8; SALT], kdf: KdfParams) -> Re
             b.extend_from_slice(&header);
             master
         }
+        Secret::EpochRecipient(eb) => {
+            b.push(KDF_EPOCH);
+            b.extend_from_slice(&eb.epoch_id);
+            let (header, master) = pq::encapsulate(&eb.key)?;
+            b.extend_from_slice(&header);
+            master
+        }
         Secret::Recipients(pks) => {
             if pks.is_empty() || pks.len() > MAX_RECIPIENTS {
                 return Err(format!("between 1 and {MAX_RECIPIENTS} recipients"));
@@ -189,9 +203,27 @@ pub(crate) fn kdf_block(secret: Secret, salt: &[u8; SALT], kdf: KdfParams) -> Re
             }
             file_key
         }
-        Secret::Identity(_) => return Err("encrypt to a public key, not with a secret key".into()),
+        Secret::Identity(_) | Secret::Keyring(..) => return Err("encrypt to a public key, not with a secret key".into()),
     };
     Ok((b, master))
+}
+
+/// Multi-recipient: try every candidate key on every stanza. (Which one matched can leak via timing.)
+fn open_multi(params: &[u8], keys: &[&pq::SecretKey]) -> Result<[u8; KEY], String> {
+    let count = *params.first().ok_or("message too short")?;
+    let need = kdf_params_len(KDF_MULTI, Some(count)).ok_or("bad recipient count")?;
+    let p = params.get(..need).ok_or("message too short")?;
+    let file_id: [u8; 16] = p[1..17].try_into().unwrap();
+    for (i, st) in p[17..].chunks_exact(STANZA_LEN).enumerate() {
+        for sk in keys {
+            let Ok(secret_i) = pq::decapsulate(sk, &st[..pq::HEADER_LEN]) else { continue };
+            let wrap = multi_wrap_key(&secret_i, &file_id, count, i as u8);
+            if let Ok(k) = suite::open(Suite::Cascade, &wrap, &[0u8; NONCE], &stanza_aad(&file_id, count, i as u8), st[pq::HEADER_LEN..].to_vec()) {
+                return k.try_into().map_err(|_| "corrupt stanza".to_string());
+            }
+        }
+    }
+    Err("you are not one of the recipients of this message (no stanza opens with this key)".into())
 }
 
 fn multi_wrap_key(secret: &[u8; KEY], file_id: &[u8; 16], count: u8, i: u8) -> [u8; KEY] {
@@ -214,6 +246,7 @@ pub(crate) fn kdf_params_len(kdf_byte: u8, next: Option<u8>) -> Option<usize> {
         KDF_ARGON2ID => Some(ARGON_PARAMS_LEN),
         KDF_HYBRID_PQ => Some(pq::HEADER_LEN),
         KDF_MULTI => next.filter(|&c| c >= 1 && c as usize <= MAX_RECIPIENTS).map(|c| 1 + 16 + c as usize * STANZA_LEN),
+        KDF_EPOCH => Some(16 + pq::HEADER_LEN),
         _ => None,
     }
 }
@@ -243,24 +276,25 @@ pub(crate) fn kdf_open(block: &[u8], secret: Secret) -> Result<[u8; KEY], String
             password_to_key(pw, &salt, kdf)
         }
         (KDF_HYBRID_PQ, Secret::Identity(sk)) => pq::decapsulate(sk, params.get(..pq::HEADER_LEN).ok_or("message too short")?),
-        (KDF_MULTI, Secret::Identity(sk)) => {
-            let count = *params.first().ok_or("message too short")?;
-            let need = kdf_params_len(KDF_MULTI, Some(count)).ok_or("bad recipient count")?;
-            let p = params.get(..need).ok_or("message too short")?;
-            let file_id: [u8; 16] = p[1..17].try_into().unwrap();
-            // Anonymous stanzas: try each one. (Which stanza matched can leak through timing.)
-            for (i, st) in p[17..].chunks_exact(STANZA_LEN).enumerate() {
-                let Ok(secret_i) = pq::decapsulate(sk, &st[..pq::HEADER_LEN]) else { continue };
-                let wrap = multi_wrap_key(&secret_i, &file_id, count, i as u8);
-                if let Ok(k) = suite::open(Suite::Cascade, &wrap, &[0u8; NONCE], &stanza_aad(&file_id, count, i as u8), st[pq::HEADER_LEN..].to_vec()) {
-                    return k.try_into().map_err(|_| "corrupt stanza".to_string());
-                }
-            }
-            Err("you are not one of the recipients of this message (no stanza opens with this key)".into())
+        (KDF_MULTI, Secret::Identity(sk)) => open_multi(params, &[sk]),
+        (KDF_MULTI, Secret::Keyring(id, eps)) => {
+            let mut keys: Vec<&pq::SecretKey> = vec![id];
+            keys.extend(eps.iter().map(|h| &h.key));
+            open_multi(params, &keys)
         }
+        (KDF_HYBRID_PQ, Secret::Keyring(id, _)) => pq::decapsulate(id, params.get(..pq::HEADER_LEN).ok_or("message too short")?),
+        (KDF_EPOCH, Secret::Keyring(_, eps)) => {
+            let p = params.get(..16 + pq::HEADER_LEN).ok_or("message too short")?;
+            let id: [u8; 16] = p[..16].try_into().unwrap();
+            let held = eps.iter().find(|h| h.epoch_id == id).ok_or(
+                "this message was sent to one of your epoch keys that you no longer hold (deleted for forward secrecy, or never yours)",
+            )?;
+            pq::decapsulate(&held.key, &p[16..])
+        }
+        (KDF_EPOCH, Secret::Identity(_)) => Err("this message was sent to an epoch key; decrypt with --identity (HC640 loads your epoch keys)".into()),
         (KDF_RAW, _) => Err("this message was encrypted with a key; use --key".into()),
         (KDF_ARGON2ID, _) => Err("this message was encrypted with a password; use --password".into()),
-        (KDF_HYBRID_PQ | KDF_MULTI, _) => Err("this message was encrypted to a public key; use --identity".into()),
+        (KDF_HYBRID_PQ | KDF_MULTI | KDF_EPOCH, _) => Err("this message was encrypted to a public key; use --identity".into()),
         (k, _) => Err(format!("unknown key type {k}")),
     }
 }
@@ -301,7 +335,7 @@ pub fn kind_of_kdf_byte(b: u8) -> Option<KeyKind> {
     match b {
         KDF_RAW => Some(KeyKind::Key),
         KDF_ARGON2ID => Some(KeyKind::Password),
-        KDF_HYBRID_PQ | KDF_MULTI => Some(KeyKind::PublicKey),
+        KDF_HYBRID_PQ | KDF_MULTI | KDF_EPOCH => Some(KeyKind::PublicKey),
         _ => None,
     }
 }
@@ -311,7 +345,7 @@ pub fn key_kind(syms: &[Symbol]) -> Result<KeyKind, String> {
     match msg.get(..2) {
         Some([VERSION, KDF_RAW]) => Ok(KeyKind::Key),
         Some([VERSION, KDF_ARGON2ID]) => Ok(KeyKind::Password),
-        Some([VERSION, KDF_HYBRID_PQ | KDF_MULTI]) => Ok(KeyKind::PublicKey),
+        Some([VERSION, KDF_HYBRID_PQ | KDF_MULTI | KDF_EPOCH]) => Ok(KeyKind::PublicKey),
         Some([VERSION, k]) => Err(format!("unknown key type {k}")),
         Some([v, _]) => Err(format!("unsupported HC640 version {v} (expected {VERSION})")),
         _ => Err("message too short".into()),
@@ -609,6 +643,46 @@ mod tests {
         let signed = seal_signed(Secret::Recipients(&pubs), &N, &S, FAST, b"pay Carol", Some(&alice)).unwrap();
         assert!(open_verified(Secret::Identity(&carol), &forge(&signed), Some(&alice.public())).is_err());
         assert_eq!(open_verified(Secret::Identity(&carol), &signed, Some(&alice.public())).unwrap().plaintext, b"pay Carol");
+    }
+
+    /// The forward-secrecy property itself: once the epoch secret is gone, even the full identity
+    /// key can't read the message.
+    #[test]
+    fn forward_secrecy_epoch_messages() {
+        let alice = pq::SecretKey::generate();
+        let now = 1_000_000;
+        let (bundle, stored, _, _) = crate::epoch::create(&alice, now, 86400).unwrap();
+        let b = crate::epoch::verify(&bundle, now + 10).unwrap();
+        let syms = seal(Secret::EpochRecipient(&b), &N, &S, FAST, b"for this week only").unwrap();
+        // Alice holds the epoch secret: she can read it.
+        let d = std::env::temp_dir().join(format!("hc640-fs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        crate::epoch::save(&d, &b.epoch_id, &stored).unwrap();
+        let held = crate::epoch::load_all(&d, &alice);
+        assert_eq!(open(Secret::Keyring(&alice, &held), &syms).unwrap(), b"for this week only");
+        // Epoch secret deleted (expired and pruned): the identity key alone can't read it.
+        assert_eq!(crate::epoch::prune(&d, b.not_after + 1, 0), 1);
+        let held = crate::epoch::load_all(&d, &alice);
+        assert!(held.is_empty());
+        assert!(open(Secret::Keyring(&alice, &held), &syms).unwrap_err().contains("no longer hold"));
+        assert!(open(Secret::Identity(&alice), &syms).is_err());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn epoch_keys_in_multi_recipient_messages() {
+        let (alice, bob) = (pq::SecretKey::generate(), pq::SecretKey::generate());
+        let (bundle, stored, _, _) = crate::epoch::create(&alice, 1_000_000, 86400).unwrap();
+        let b = crate::epoch::verify(&bundle, 1_000_000).unwrap();
+        let syms = seal(Secret::Recipients(&[b.key.clone(), bob.public()]), &N, &S, FAST, b"group").unwrap();
+        let d = std::env::temp_dir().join(format!("hc640-fsm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        crate::epoch::save(&d, &b.epoch_id, &stored).unwrap();
+        let held = crate::epoch::load_all(&d, &alice);
+        assert_eq!(open(Secret::Keyring(&alice, &held), &syms).unwrap(), b"group");
+        assert_eq!(open(Secret::Identity(&bob), &syms).unwrap(), b"group");
+        assert!(open(Secret::Identity(&alice), &syms).is_err(), "alice's identity alone must not open her epoch stanza");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

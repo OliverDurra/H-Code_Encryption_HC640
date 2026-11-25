@@ -4,6 +4,7 @@
 
 pub mod aead;
 pub mod cipher;
+pub mod epoch;
 pub mod format;
 pub mod glyph;
 pub mod pairing;

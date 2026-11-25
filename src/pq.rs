@@ -58,11 +58,13 @@ const MIN_KEYFILE_T: u32 = 2;
 const OLD_PREFIXES: [&str; 4] = ["HC640-PUBLIC-1:", "HC640-PUBLIC-2:", "HC640-SECRET-1:", "HC640-SECRET-2:"];
 const OLD_KEY: &str = "old HC640 key file (ML-KEM-768); make a new one with `hc640 pq-keygen`";
 
+#[derive(Clone)]
 struct VerifyKeys {
     ed: [u8; ED_PUB_LEN],
     dsa: Vec<u8>,
 }
 
+#[derive(Clone)]
 pub struct PublicKey {
     x: [u8; X_LEN],
     ek: Vec<u8>,
@@ -190,6 +192,29 @@ impl SecretKey {
             dsa: ml_dsa::SigningKey::<MlDsa65>::from_seed(&dsa.into()).verifying_key().encode().to_vec(),
         });
         PublicKey { x: x25519(self.x, X25519_BASEPOINT_BYTES), ek: ek.to_bytes().to_vec(), verify }
+    }
+
+    /// A new encryption-only key pair (no signing keys): used for short-lived epoch keys.
+    pub fn generate_encryption_only() -> Self {
+        SecretKey { x: random(), seed: random(), sign: None }
+    }
+
+    /// The encryption half of the secret: x25519 scalar || ML-KEM seed (96 bytes).
+    pub fn enc_secret_raw(&self) -> Vec<u8> {
+        [self.x.as_slice(), &self.seed].concat()
+    }
+
+    pub fn from_enc_secret_raw(b: &[u8]) -> Result<Self, String> {
+        if b.len() != X_LEN + SEED_LEN {
+            return Err("encryption secret has wrong length".into());
+        }
+        Ok(SecretKey { x: b[..X_LEN].try_into().unwrap(), seed: b[X_LEN..].try_into().unwrap(), sign: None })
+    }
+
+    /// The encryption-only public half (x25519 || ML-KEM), without signing keys.
+    pub fn enc_public(&self) -> PublicKey {
+        let (_, ek) = MlKem1024::from_seed(&self.seed.into());
+        PublicKey { x: x25519(self.x, X25519_BASEPOINT_BYTES), ek: ek.to_bytes().to_vec(), verify: None }
     }
 
     /// A key for sealing local data (e.g. pairing records) that only this identity can open.
@@ -345,10 +370,31 @@ impl PublicKey {
         if OLD_PREFIXES.iter().any(|p| s.starts_with(p)) {
             return Err(OLD_KEY.into());
         }
-        let (b, v2) = (unhex(s.strip_prefix(PUB_PREFIX).ok_or("not an HC640 public key")?)?, true);
-        let want = X_LEN + EK_LEN + if v2 { ED_PUB_LEN + DSA_PUB_LEN } else { 0 };
-        if b.len() != want {
+        Self::from_raw(&unhex(s.strip_prefix(PUB_PREFIX).ok_or("not an HC640 public key")?)?)
+    }
+
+    /// Full identity public key as raw bytes: x25519 || mlkem_ek || ed25519 || mldsa.
+    pub fn to_raw(&self) -> Vec<u8> {
+        let v = self.verify.as_ref().expect("identity keys have signing keys");
+        [self.x.as_slice(), &self.ek, &v.ed, &v.dsa].concat()
+    }
+
+    pub fn from_raw(b: &[u8]) -> Result<Self, String> {
+        if b.len() != X_LEN + EK_LEN + ED_PUB_LEN + DSA_PUB_LEN {
             return Err("public key has wrong length".into());
+        }
+        let mut pk = Self::enc_from_raw(&b[..X_LEN + EK_LEN])?;
+        let o = X_LEN + EK_LEN;
+        let v = VerifyKeys { ed: b[o..o + ED_PUB_LEN].try_into().unwrap(), dsa: b[o + ED_PUB_LEN..].to_vec() };
+        ed25519_dalek::VerifyingKey::from_bytes(&v.ed).map_err(|_| "invalid Ed25519 public key")?;
+        pk.verify = Some(v);
+        Ok(pk)
+    }
+
+    /// Encryption-only public key (used for epoch keys): x25519 || mlkem_ek, validated.
+    pub fn enc_from_raw(b: &[u8]) -> Result<Self, String> {
+        if b.len() != X_LEN + EK_LEN {
+            return Err("encryption key has wrong length".into());
         }
         let x: [u8; X_LEN] = b[..X_LEN].try_into().unwrap();
         // Reject low-order X25519 points (all-zero shared secret for every scalar). Found by the
@@ -356,16 +402,13 @@ impl PublicKey {
         if x25519([0x5Au8; 32], x) == [0u8; 32] {
             return Err("invalid X25519 public key (low-order point)".into());
         }
-        let ek = b[X_LEN..X_LEN + EK_LEN].to_vec();
+        let ek = b[X_LEN..].to_vec();
         EncapsulationKey::<MlKem1024>::new_from_slice(&ek).map_err(|_| "invalid ML-KEM public key")?;
-        let verify = v2.then(|| {
-            let o = X_LEN + EK_LEN;
-            VerifyKeys { ed: b[o..o + ED_PUB_LEN].try_into().unwrap(), dsa: b[o + ED_PUB_LEN..].to_vec() }
-        });
-        if let Some(v) = &verify {
-            ed25519_dalek::VerifyingKey::from_bytes(&v.ed).map_err(|_| "invalid Ed25519 public key")?;
-        }
-        Ok(PublicKey { x: b[..X_LEN].try_into().unwrap(), ek, verify })
+        Ok(PublicKey { x, ek, verify: None })
+    }
+
+    pub fn enc_raw(&self) -> Vec<u8> {
+        [self.x.as_slice(), &self.ek].concat()
     }
 }
 

@@ -57,5 +57,10 @@ fn main() {
         hc640::stream::encrypt(Secret::Key(&key), &s, fast, suite::Suite::Cascade, chunk, None, &vec![7u8; len][..], &mut out).unwrap();
         put("stream", name, &out);
     }
+    let (bundle, _, _, _) = hc640::epoch::create(&alice, 999_000, 86400).unwrap();
+    put("epoch", "bundle", bundle.as_bytes());
+    let eb = hc640::epoch::verify(&bundle, 1_000_000).unwrap();
+    let em = format::seal(Secret::EpochRecipient(&eb), &n, &s, fast, b"fs").unwrap();
+    put("message_bytes", "epoch", &glyph::symbols_to_bytes(&em).unwrap());
     eprintln!("corpus written to fuzz/corpus/");
 }

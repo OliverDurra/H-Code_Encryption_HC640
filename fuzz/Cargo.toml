@@ -88,3 +88,10 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "epoch"
+path = "fuzz_targets/epoch.rs"
+test = false
+doc = false
+bench = false
+

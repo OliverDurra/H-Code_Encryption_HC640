@@ -151,6 +151,37 @@ opt-out, and HC640 warns every time an unprotected key is used.
 `--password-file PATH` reads the password from a file, for scripts. There is no
 `--password VALUE` flag on purpose: command-line arguments leak into shell history and `ps`.
 
+## Forward secrecy (epoch keys)
+
+```sh
+Alice (weekly):  hc640 epoch new --identity alice.sec > alice.epoch     # publish alice.epoch
+Bob:             hc640 encrypt --to alice.epoch --sign bob.sec < msg > msg.hc640
+Alice:           hc640 decrypt --identity alice.sec --from bob.pub < msg.hc640
+```
+
+An epoch key is a short-lived encryption key (ML-KEM-1024 + X25519), valid for 7 days by default
+(`--days`). It's signed by Alice's long-term identity key (ML-DSA-65 + Ed25519), like Signal's signed
+prekeys. Senders check the signature, the validity window and the usual trust state of Alice's identity.
+A forged or expired bundle is refused. The epoch's secret half is stored locally, sealed under `alice.sec`.
+`--keep-days` (default 7) after the epoch ends, HC640 **overwrites and deletes** it: automatically on
+`decrypt` and `epoch new`, or with `hc640 epoch prune alice.pub`.
+
+From then on, messages sent to that epoch can't be read by anyone, **even with `alice.sec` and its
+passphrase** (tested). A stolen identity key exposes at most the messages of epochs not yet deleted
+(about 2 weeks with the defaults), not the whole history. Works for single and multiple recipients, and
+for text messages and streams. Encrypting to a plain `.pub` still works, with a note that it has no
+forward secrecy.
+
+Limits:
+- **Window, not per-message.** Forward secrecy is per epoch (days), not per message. Signal's ratchet is
+  per message, but needs both sides online.
+- **No post-compromise security.** A thief with `alice.sec` can sign new epoch keys and read *future*
+  messages until Alice notices. Forward secrecy protects the past only.
+- **Deletion is best effort.** Overwriting can't reach SSD wear-levelled copies, filesystem journals,
+  snapshots or backups of `~/.hc640/epochs`. Keep that directory out of backups.
+- **Senders need a current bundle.** Alice must publish a fresh one before the old one expires.
+  The epoch ID in a message shows which epoch (roughly when) it was sent to.
+
 ## Multiple recipients
 
 ```sh
@@ -248,9 +279,9 @@ Measured on this machine (`cargo run --release --example bench`):
 
 ## Fuzzing
 
-Ten libFuzzer targets in `fuzz/` cover every parser of untrusted input: message text and raw message bytes,
+Eleven libFuzzer targets in `fuzz/` cover every parser of untrusted input: message text and raw message bytes,
 glyph decoding, public and secret key files (including the protected-file parser), the XHC640-Poly1305 and
-cascade AEADs, pairing invitations and records, typed words, and binary streams. Besides "must not crash", the targets check
+cascade AEADs, pairing invitations and records, typed words, binary streams, and epoch-key bundles. Besides "must not crash", the targets check
 properties: seal→open round-trips, a flipped byte is always rejected, a random tag is never accepted, a failed
 open leaves the buffer untouched, and anything that parses re-serialises identically.
 

@@ -1,3 +1,4 @@
+use hc640::epoch;
 use hc640::format::{self, KdfParams, KeyKind, Secret, Style, SALT};
 use hc640::pq;
 use hc640::stream;
@@ -20,6 +21,12 @@ USAGE:
   hc640 phrase YOU.pub                  your challenge + countersign card (for when others verify you)
   hc640 verify THEM.pub [--answer WORDS] check someone's key by challenge and countersign, then trust it
   hc640 trusted                         list keys you have verified in person
+
+FORWARD SECRECY (short-lived epoch keys, like Signal's signed prekeys):
+  hc640 epoch new --identity YOU.sec [--days 7] > YOU.epoch   publish this; senders use --to YOU.epoch
+  hc640 epoch list YOU.pub | hc640 epoch prune YOU.pub [--keep-days 7]
+        Epoch secrets are deleted --keep-days after they expire (also automatically on decrypt and
+        epoch new). After that, messages sent to that epoch can't be read by anyone, even with YOU.sec.
 
 PAIRING (hotel key cards: a fresh spoken challenge every time, with a duress answer):
   hc640 pair create NAME --to THEM.pub --identity YOU.sec [--valid-days N]   > invite.txt
@@ -89,10 +96,14 @@ fn random<const N: usize>() -> [u8; N] {
     b
 }
 
+/// A --to argument: (path, identity fingerprint, key to encrypt to, epoch bundle if it was one).
+type RecipientArg = (String, Option<[u8; 32]>, pq::PublicKey, Option<epoch::Bundle>);
+
 enum Src {
     Key([u8; 32]),
     Recipient(pq::PublicKey),
     Recipients(Vec<pq::PublicKey>),
+    EpochRecipient(epoch::Bundle),
     Identity(pq::SecretKey),
     Password(String),
     PromptPassword,
@@ -249,6 +260,32 @@ fn expiry_note(exp: u64) -> String {
     }
 }
 
+fn home() -> std::path::PathBuf {
+    store().parent().map(|p| p.to_path_buf()).unwrap_or_else(|| die("no HC640 home directory"))
+}
+
+/// For an identity: prune expired epoch secrets, then load the rest.
+fn held_epochs(src: &Src, keep_days: u64) -> Vec<epoch::Held> {
+    match src {
+        Src::Identity(sk) => {
+            let d = epoch::dir(&home(), &sk.public());
+            let n = epoch::prune(&d, pairing::now(), keep_days * 86400);
+            if n > 0 {
+                eprintln!("hc640: deleted {n} expired epoch key(s) (forward secrecy)");
+            }
+            epoch::load_all(&d, sk)
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn keyring_secret<'a>(src: &'a Src, held: &'a [epoch::Held]) -> Secret<'a> {
+    match src {
+        Src::Identity(sk) => Secret::Keyring(sk, held),
+        other => secret(other),
+    }
+}
+
 /// Turns `--password` into an actual password by prompting (twice when encrypting).
 fn resolve(src: Option<Src>, confirm: bool) -> Src {
     match src.unwrap_or_else(|| die("missing secret (--password, --key, --to, --identity, ...)")) {
@@ -269,6 +306,7 @@ fn secret(src: &Src) -> Secret<'_> {
         Src::Password(p) => Secret::Password(p.as_bytes()),
         Src::Recipient(pk) => Secret::Recipient(pk),
         Src::Recipients(pks) => Secret::Recipients(pks),
+        Src::EpochRecipient(b) => Secret::EpochRecipient(b),
         Src::Identity(sk) => Secret::Identity(sk),
         Src::PromptPassword => unreachable!("resolved before use"),
     }
@@ -288,11 +326,14 @@ fn main() {
     let mut answer: Option<String> = None;
     let mut src = None;
     let mut pos: Vec<String> = Vec::new();
-    let mut recipients: Vec<(String, pq::PublicKey)> = Vec::new();
+    // (label, identity fingerprint, key to encrypt to, epoch bundle if any)
+    let mut recipients: Vec<RecipientArg> = Vec::new();
+    let mut keep_days: u64 = 7;
+    let mut epoch_days: u64 = 7;
     let mut id_path: Option<String> = None;
     let mut valid_days: u64 = 30;
     let mut duress_file: Option<String> = None;
-    let pairing_cmd = matches!(cmd, "pair" | "challenge" | "respond");
+    let pairing_cmd = matches!(cmd, "pair" | "challenge" | "respond" | "epoch");
     let mut signer: Option<pq::SecretKey> = None;
     let mut from: Option<pq::PublicKey> = None;
     let mut style = Style::Text;
@@ -308,7 +349,14 @@ fn main() {
             "--password" => Some(Src::PromptPassword),
             "--to" => {
                 let p = val();
-                recipients.push((p.clone(), pq::PublicKey::from_text(&read_file(&p)).unwrap_or_else(|e| die(&format!("{p}: {e}")))));
+                let text = read_file(&p);
+                if epoch::is_bundle(&text) {
+                    let b = epoch::verify(&text, pairing::now()).unwrap_or_else(|e| die(&format!("{p}: {e}")));
+                    recipients.push((p.clone(), b.identity.fingerprint(), b.key.clone(), Some(b)));
+                } else {
+                    let k = pq::PublicKey::from_text(&text).unwrap_or_else(|e| die(&format!("{p}: {e}")));
+                    recipients.push((p.clone(), k.fingerprint(), k, None));
+                }
                 None
             }
             "--identity" if pairing_cmd => {
@@ -316,6 +364,14 @@ fn main() {
                 None
             }
             "--identity" => Some(Src::Identity(load_secret(&val(), &pass_file))),
+            "--keep-days" => {
+                keep_days = val().parse().ok().filter(|d| *d <= 3650).unwrap_or_else(|| die("--keep-days must be 0..3650"));
+                None
+            }
+            "--days" => {
+                epoch_days = val().parse().ok().filter(|d| (1..=365).contains(d)).unwrap_or_else(|| die("--days must be 1..365"));
+                None
+            }
             "--valid-days" => {
                 valid_days = val().parse().ok().filter(|d| (1..=3650).contains(d)).unwrap_or_else(|| die("--valid-days must be 1..3650"));
                 None
@@ -391,14 +447,15 @@ fn main() {
         }
     }
 
+    let mut recipient_ids: Vec<(String, Option<[u8; 32]>, Option<u64>)> = Vec::new();
     if !recipients.is_empty() {
         if src.is_some() {
             die("give only one secret (--key, --key-file, --password, --password-file, --to, --identity)");
         }
-        // Drop duplicates (same fingerprint), keeping the first.
+        // Drop duplicates (same identity), keeping the first.
         let mut seen = std::collections::HashSet::new();
-        recipients.retain(|(p, k)| {
-            let new = seen.insert(k.fingerprint());
+        recipients.retain(|(p, fp, _, _)| {
+            let new = seen.insert(*fp);
             if !new {
                 eprintln!("hc640: note: {p} is a duplicate recipient; ignoring it");
             }
@@ -407,10 +464,15 @@ fn main() {
         if recipients.len() > format::MAX_RECIPIENTS {
             die(&format!("at most {} recipients", format::MAX_RECIPIENTS));
         }
+        recipient_ids = recipients.iter().map(|(p, fp, _, b)| (p.clone(), *fp, b.as_ref().map(|b| b.not_after))).collect();
         src = Some(if recipients.len() == 1 {
-            Src::Recipient(recipients.pop().unwrap().1)
+            let (_, _, k, b) = recipients.pop().unwrap();
+            match b {
+                Some(b) => Src::EpochRecipient(b),
+                None => Src::Recipient(k),
+            }
         } else {
-            Src::Recipients(recipients.into_iter().map(|(_, k)| k).collect())
+            Src::Recipients(recipients.into_iter().map(|(_, _, k, _)| k).collect())
         });
     }
     let name: Option<String> = pos.first().cloned();
@@ -467,6 +529,7 @@ fn main() {
                     let path = pair_path(&pname);
                     let peer = match src {
                         Some(Src::Recipient(pk)) => pk,
+                        Some(Src::EpochRecipient(_)) => die("pair with their long-term .pub, not an epoch key"),
                         _ => die("pair create needs --to THEM.pub"),
                     };
                     let (sk, kp) = unlock_protected(&id_path.unwrap_or_else(|| die("pair create needs --identity YOU.sec")), &pass_file);
@@ -619,6 +682,46 @@ fn main() {
             };
             writeln!(out, "Answer: \"{}\"", words_of(&ans)).unwrap();
         }
+        "epoch" => {
+            let action = pos.first().map(String::as_str).unwrap_or("");
+            match action {
+                "new" => {
+                    let idp = id_path.unwrap_or_else(|| die("usage: hc640 epoch new --identity YOU.sec [--days 7]"));
+                    let sk = load_secret(&idp, &pass_file);
+                    if !sk.can_sign() {
+                        die("that key file has no signing keys; run pq-keygen again");
+                    }
+                    let d = epoch::dir(&home(), &sk.public());
+                    let pruned = epoch::prune(&d, pairing::now(), keep_days * 86400);
+                    let days = epoch_days;
+                    let (bundle, stored, id, not_after) = epoch::create(&sk, pairing::now(), days * 86400).unwrap_or_else(|e| die(&e));
+                    epoch::save(&d, &id, &stored).unwrap_or_else(|e| die(&e));
+                    out.write_all(bundle.as_bytes()).unwrap();
+                    eprintln!("new epoch key ({}); its secret is deleted {keep_days} day(s) after that.", expiry_note(not_after));
+                    eprintln!("Publish the output; senders use --to on it. Make the next one before this expires.");
+                    if pruned > 0 {
+                        eprintln!("deleted {pruned} expired epoch key(s)");
+                    }
+                }
+                "list" | "prune" => {
+                    let path = pos.get(1).cloned().unwrap_or_else(|| die(&format!("usage: hc640 epoch {action} YOU.pub")));
+                    let pk = pq::PublicKey::from_text(&read_file(&path)).unwrap_or_else(|e| die(&e));
+                    let d = epoch::dir(&home(), &pk);
+                    if action == "prune" {
+                        let n = epoch::prune(&d, pairing::now(), keep_days * 86400);
+                        eprintln!("deleted {n} expired epoch key(s)");
+                    }
+                    let l = epoch::list(&d);
+                    if l.is_empty() {
+                        writeln!(out, "no epoch keys held").unwrap();
+                    }
+                    for (id, until) in l {
+                        writeln!(out, "{}  {}", id[..8].iter().map(|b| format!("{b:02x}")).collect::<String>(), expiry_note(until)).unwrap();
+                    }
+                }
+                _ => die("usage: hc640 epoch new|list|prune ..."),
+            }
+        }
         "phrase" => {
             let path = name.unwrap_or_else(|| die("usage: hc640 phrase YOU.pub"));
             let pk = pq::PublicKey::from_text(&read_file(&path)).unwrap_or_else(|e| die(&e));
@@ -707,13 +810,13 @@ fn main() {
             if from.is_some() {
                 die("--from is for decrypting; to sign, use --sign YOU.sec");
             }
-            let to: Vec<&pq::PublicKey> = match &src {
-                Src::Recipient(pk) => vec![pk],
-                Src::Recipients(pks) => pks.iter().collect(),
-                _ => vec![],
-            };
-            for pk in &to {
-                if let Some(fp) = pk.fingerprint() {
+            let to = &recipient_ids;
+            for (path, fp, epoch_until) in to {
+                match epoch_until {
+                    Some(t) => eprintln!("hc640: {path}: forward-secret epoch key ({})", expiry_note(*t)),
+                    None => eprintln!("hc640: note: {path} is a long-term key: no forward secrecy (ask them for `hc640 epoch new`)"),
+                }
+                if let Some(fp) = *fp {
                     let who = pq::fingerprint_glyphs(&fp);
                     if trust::default_store().is_some_and(|s| trust::is_compromised(&s, &fp)) {
                         die(&format!("recipient {who} is flagged COMPROMISED (a duress signal was received); refusing to encrypt to it"));
@@ -723,6 +826,7 @@ fn main() {
                     }
                 }
             }
+            let to: Vec<_> = to.iter().collect();
             if to.len() > 1 && signer.is_none() {
                 eprintln!("hc640: warning: {} recipients and no --sign: any one of them could alter this message for the others", to.len());
             }
@@ -750,7 +854,7 @@ fn main() {
                 Some(Src::Password(_) | Src::PromptPassword) => KeyKind::Password,
                 Some(Src::Key(_)) => KeyKind::Key,
                 Some(Src::Identity(_)) => KeyKind::PublicKey,
-                Some(Src::Recipient(_) | Src::Recipients(_)) => die("decrypt with --identity YOUR.sec; --to is for encrypting"),
+                Some(Src::Recipient(_) | Src::Recipients(_) | Src::EpochRecipient(_)) => die("decrypt with --identity YOUR.sec; --to is for encrypting"),
                 None => die("missing secret (--password, --key, --identity, ...)"),
             };
             let mismatch = |k: KeyKind| match k {
@@ -797,8 +901,9 @@ fn main() {
                     }
                 }
                 let src = resolve(src, false);
+                let held = held_epochs(&src, keep_days);
                 let input = std::io::Cursor::new(head).chain(stdin);
-                let info = stream::decrypt(secret(&src), from.as_ref(), input, &mut sink).unwrap_or_else(|e| fail(e));
+                let info = stream::decrypt(keyring_secret(&src, &held), from.as_ref(), input, &mut sink).unwrap_or_else(|e| fail(e));
                 (info.signer, info.verified)
             } else {
                 let mut input = head;
@@ -811,7 +916,8 @@ fn main() {
                     Err(e) => fail(e),
                 }
                 let src = resolve(src, false);
-                let o = format::open_verified(secret(&src), &syms, from.as_ref()).unwrap_or_else(|e| fail(e));
+                let held = held_epochs(&src, keep_days);
+                let o = format::open_verified(keyring_secret(&src, &held), &syms, from.as_ref()).unwrap_or_else(|e| fail(e));
                 sink.write_all(&o.plaintext).unwrap_or_else(|e| fail(e.to_string()));
                 (o.signer, o.verified)
             };
