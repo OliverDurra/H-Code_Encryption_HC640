@@ -1,4 +1,4 @@
-# XHC640-Poly1305 — specification v1
+# XHC640-Poly1305 — specification v1 (HC640 cipher v3)
 
 Status: experimental. The test `aead::tests::matches_spec_from_raw_primitives` rebuilds
 this construction from `HC640.encrypt_block` and one-shot Poly1305 and checks it against the
@@ -45,8 +45,8 @@ K   = 000102...1f
 N   = 404142...57
 A   = "HC640"
 P   = "In the beginning was the Word"
-C   = b3146006459a26c3c0000e30241dfefddac8cf9f7a9bd75ba5c1dbfb7a
-T   = 42b2989dbd3714f9843ab01f47d04543
+C   = b3955f26749bc976c21d1a59cfdc07aceafd1a8d0652f704edca0cd008
+T   = 72954081daa12a647823163ac85115dc
 ```
 
 ## Security argument (informal)

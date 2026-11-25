@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 
 pub const MAGIC: &[u8; 8] = b"HC640STR";
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2; // v2: HC640 cipher v3
 pub const DEFAULT_CHUNK_LOG2: u8 = 16; // 64 KiB
 const MIN_CHUNK_LOG2: u8 = 10;
 const MAX_CHUNK_LOG2: u8 = 24;

@@ -27,7 +27,7 @@ use sha2::Sha256;
 use zeroize::Zeroize;
 
 const INVITE_MAGIC: &[u8; 12] = b"HC640-PAIR-1";
-const RECORD_AAD: &[u8] = b"HC640 pair record v1";
+const RECORD_AAD: &[u8] = b"HC640 pair record v2"; // v2: HC640 cipher v3
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 pub const WORDS: usize = 4;

@@ -47,10 +47,11 @@ const DSA_CTX: &[u8] = b"HC640 v4 signature";
 const PUB_PREFIX: &str = "HC640-PUBLIC-3:";
 const SEC_PREFIX: &str = "HC640-SECRET-3:"; // unprotected (plain hex)
 /// Passphrase-protected secret key file:
-///   "HC640-SECRET-4:" base64url( m_cost (u32 BE) || t_cost (u32 BE) || lanes (1) || salt (16)
+///   "HC640-SECRET-5:" base64url( m_cost (u32 BE) || t_cost (u32 BE) || lanes (1) || salt (16)
 ///                                || nonce (24) || suite (1) || cascade-sealed secret (160 + 32) )
 ///   wrap_key = Argon2id(passphrase, salt, m, t, lanes); AAD = prefix || every byte before the sealed part.
-const SEC_PREFIX_PROTECTED: &str = "HC640-SECRET-4:";
+const SEC_PREFIX_PROTECTED: &str = "HC640-SECRET-5:"; // v5: sealed with HC640 cipher v3
+const SEC_PREFIX_PROTECTED_V4: &str = "HC640-SECRET-4:";
 const SECRET_LEN: usize = X_LEN + SEED_LEN + 64;
 /// Minimum Argon2id cost accepted in a protected key file (OWASP minimum: 19 MiB, 2 passes).
 const MIN_KEYFILE_M_KIB: u32 = 19 * 1024;
@@ -110,6 +111,10 @@ pub struct ProtectedParts {
 
 pub fn parse_protected(text: &str) -> Result<ProtectedParts, String> {
     use base64::Engine;
+    if text.trim().starts_with(SEC_PREFIX_PROTECTED_V4) {
+        return Err("this key file was protected by an older HC640 (cipher v2) and can't be opened by this version; \
+                    open it with the older HC640 and re-protect it, or make a new key".into());
+    }
     let body = text.trim().strip_prefix(SEC_PREFIX_PROTECTED).ok_or("not a protected HC640 secret key")?;
     let b = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body).map_err(|_| "corrupt key file")?;
     if b.len() != PROTECTED_HEAD + SECRET_LEN + 32 {
@@ -137,6 +142,9 @@ pub fn parse_protected(text: &str) -> Result<ProtectedParts, String> {
 
 /// True if this key-file text is passphrase-protected.
 pub fn is_protected(text: &str) -> bool {
+    if text.trim().starts_with(SEC_PREFIX_PROTECTED_V4) {
+        return true; // so callers try to open it and get the clear "older version" error
+    }
     text.trim().starts_with(SEC_PREFIX_PROTECTED)
 }
 

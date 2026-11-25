@@ -1,29 +1,24 @@
-//! HC640 block cipher: 128-bit block, 256-bit key, 16-round substitution-permutation network.
+//! HC640 block cipher (v3): 128-bit block, 256-bit key, 16-round substitution-permutation network.
 //!
-//! Round r (0..ROUNDS):  AddRoundKey -> SubBytes -> BytePermute -> WordMix
+//! Round r (0..ROUNDS):  AddRoundKey -> SubBytes -> BytePermute -> MixColumns
 //! Final:                AddRoundKey (whitening)
 //!
-//! Constant-time: there are no lookup tables and no branches or memory indices that
-//! depend on key or data. The S-box is *computed*, bitsliced: the 16 state bytes are
-//! transposed into 8 bit-planes (u16 each) and GF(2^8) inversion is done with AND/XOR
-//! on the planes, so all 16 bytes are substituted at once in a fixed instruction sequence.
+//! v3 (speed redesign): the WordMix of v2 (32-bit word rotations) is replaced by a wide-trail
+//! MixColumns: the MDS matrix circ(2,3,1,1) over GF(2^8)/0x11B applied to each 4-byte column
+//! (column c = bytes 4c..4c+3). With the byte permutation i <- 5i mod 16, which sends the four
+//! bytes of every column to four different columns in both directions, the wide-trail argument
+//! gives >= 5 active S-boxes per 2 rounds through any active column and >= 25 per 4 rounds.
+//!
+//! Every layer is computed directly on the bitsliced state (8 planes x 128 bits = 8 blocks), so
+//! the state is transposed once in and once out per block, not twice per round as in v2,
+//! where that transposing took half the time.
+//!
+//! Constant-time: no lookup tables, no secret-dependent branches or memory indices.
 
 
 pub const BLOCK: usize = 16;
 pub const KEY: usize = 32;
 pub const ROUNDS: usize = 16;
-
-/// Byte permutation: output byte i takes input byte PERM[i] (5i mod 16).
-/// Every output 32-bit word gets one byte from each input word.
-const PERM: [usize; 16] = {
-    let mut p = [0usize; 16];
-    let mut i = 0;
-    while i < 16 {
-        p[i] = (5 * i) % 16;
-        i += 1;
-    }
-    p
-};
 
 /// Affine constant for the H-Code S-box (AES uses 0x63; ours is distinct).
 const SBOX_CONST: u8 = 0xC5;
@@ -72,51 +67,69 @@ fn from_planes(p: &Planes, blocks: &mut [[u8; 16]; BATCH]) {
     }
 }
 
-/// Reduce a 15-term product mod x^8 + x^4 + x^3 + x + 1:
-/// x^k = x^(k-4) + x^(k-5) + x^(k-7) + x^(k-8)  for k >= 8.
+// ---- Tower-field inversion: GF(2^8) = GF(2^4)[y]/(y^2 + y + 8), GF(2^4) = GF(2)[x]/(x^4 + x + 1).
+// Basis-change matrices derived and checked exhaustively by proof/tower.py (field isomorphism for
+// all 256^2 products, inverse correct for all 256 inputs). Row i: bitmask of input planes XORed
+// into output plane i.
+const TO_TOWER: [u8; 8] = [0b10100001, 0b00000100, 0b11111100, 0b00011000, 0b01110000, 0b11010010, 0b10101100, 0b10100000];
+const FROM_TOWER: [u8; 8] = [0b10000001, 0b10110000, 0b00000010, 0b11000010, 0b11001010, 0b01010100, 0b10001110, 0b11010100];
+
 #[inline(always)]
-fn bs_reduce(mut prod: [u128; 15]) -> Planes {
-    for k in (8..15).rev() {
-        let t = prod[k];
-        prod[k - 4] ^= t;
-        prod[k - 5] ^= t;
-        prod[k - 7] ^= t;
-        prod[k - 8] ^= t;
-    }
-    prod[..8].try_into().unwrap()
+fn lin8(p: &Planes, rows: &[u8; 8]) -> Planes {
+    core::array::from_fn(|i| (0..8).filter(|k| (rows[i] >> k) & 1 == 1).fold(0u128, |acc, k| acc ^ p[k]))
 }
 
-/// Bitsliced multiply in GF(2^8).
+type Nib = [u128; 4];
+
+/// Bitsliced GF(2^4) multiply mod x^4 + x + 1 (16 AND).
 #[inline(always)]
-fn bs_mul(a: &Planes, b: &Planes) -> Planes {
-    let mut prod = [0u128; 15];
-    for i in 0..8 {
-        for j in 0..8 {
-            prod[i + j] ^= a[i] & b[j];
+fn m4(a: &Nib, b: &Nib) -> Nib {
+    let mut p = [0u128; 7];
+    for i in 0..4 {
+        for j in 0..4 {
+            p[i + j] ^= a[i] & b[j];
         }
     }
-    bs_reduce(prod)
-}
-
-/// Bitsliced squaring. Linear in GF(2^8): (sum a_i x^i)^2 = sum a_i x^(2i).
-#[inline(always)]
-fn bs_sq(a: &Planes) -> Planes {
-    let mut prod = [0u128; 15];
-    for i in 0..8 {
-        prod[2 * i] = a[i];
+    for k in (4..7).rev() {
+        p[k - 4] ^= p[k];
+        p[k - 3] ^= p[k];
     }
-    bs_reduce(prod)
+    [p[0], p[1], p[2], p[3]]
 }
 
-/// x^254 = x^-1 (and 0 -> 0), using 4 multiplies + 7 squarings:
-/// x^3 = x^2*x, x^15 = x^12*x^3, x^254 = x^240 * x^12 * x^2.
+/// GF(2^4) squaring (linear): (a0+a2) + a2 x + (a1+a3) x^2 + a3 x^3.
+#[inline(always)]
+fn sq4(a: &Nib) -> Nib {
+    [a[0] ^ a[2], a[2], a[1] ^ a[3], a[3]]
+}
+
+/// Multiply by the tower constant lambda = x^3 (linear).
+#[inline(always)]
+fn mul_lambda(a: &Nib) -> Nib {
+    [a[1], a[1] ^ a[2], a[2] ^ a[3], a[0] ^ a[3]]
+}
+
+#[inline(always)]
+fn x4(a: &Nib, b: &Nib) -> Nib {
+    [a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2], a[3] ^ b[3]]
+}
+
+/// x^-1 in GF(2^8) (0 -> 0) via the tower field: 5 GF(2^4) multiplies (80 AND) instead of 4
+/// GF(2^8) multiplies (256 AND). For a = h y + l:
+///   d = lambda h^2 + h l + l^2,  a^-1 = (h d^-1) y + (h + l) d^-1,  d^-1 = d^14 = d^2 d^4 d^8.
+#[inline(always)]
 fn bs_inv(x: &Planes) -> Planes {
-    let x2 = bs_sq(x);
-    let x3 = bs_mul(&x2, x);
-    let x12 = bs_sq(&bs_sq(&x3));
-    let x15 = bs_mul(&x12, &x3);
-    let x240 = bs_sq(&bs_sq(&bs_sq(&bs_sq(&x15))));
-    bs_mul(&bs_mul(&x240, &x12), &x2)
+    let t = lin8(x, &TO_TOWER);
+    let l: Nib = [t[0], t[1], t[2], t[3]];
+    let h: Nib = [t[4], t[5], t[6], t[7]];
+    let d = x4(&x4(&mul_lambda(&sq4(&h)), &m4(&h, &l)), &sq4(&l));
+    let d2 = sq4(&d);
+    let d4 = sq4(&d2);
+    let d8 = sq4(&d4);
+    let di = m4(&m4(&d2, &d4), &d8);
+    let oh = m4(&h, &di);
+    let ol = m4(&x4(&h, &l), &di);
+    lin8(&[ol[0], ol[1], ol[2], ol[3], oh[0], oh[1], oh[2], oh[3]], &FROM_TOWER)
 }
 
 /// Affine map: out = b ^ rotl(b,1) ^ rotl(b,2) ^ rotl(b,3) ^ rotl(b,4) ^ SBOX_CONST.
@@ -138,11 +151,6 @@ fn sub_bytes_batch(blocks: &mut [[u8; 16]; BATCH]) {
     from_planes(&p, blocks);
 }
 
-fn inv_sub_bytes_batch(blocks: &mut [[u8; 16]; BATCH]) {
-    let p = bs_inv(&bs_inv_affine(&to_planes(blocks)));
-    from_planes(&p, blocks);
-}
-
 fn sub_bytes(s: &mut [u8; 16]) {
     let mut b = [[0u8; 16]; BATCH];
     b[0] = *s;
@@ -152,75 +160,145 @@ fn sub_bytes(s: &mut [u8; 16]) {
 
 #[cfg(test)]
 fn inv_sub_bytes(s: &mut [u8; 16]) {
-    let mut b = [[0u8; 16]; BATCH];
-    b[0] = *s;
-    inv_sub_bytes_batch(&mut b);
-    *s = b[0];
+    let mut p = single_to_planes(s);
+    inv_sub_planes(&mut p);
+    *s = single_from_planes(&p);
 }
 
-fn words(s: &[u8; 16]) -> [u32; 4] {
-    core::array::from_fn(|i| u32::from_le_bytes(s[4 * i..4 * i + 4].try_into().unwrap()))
+/// Repeat a 16-bit lane pattern across the 8 block lanes of a plane.
+const fn rep16(m: u16) -> u128 {
+    let mut x = 0u128;
+    let mut i = 0;
+    while i < 8 {
+        x |= (m as u128) << (16 * i);
+        i += 1;
+    }
+    x
 }
 
-fn unwords(w: [u32; 4], s: &mut [u8; 16]) {
-    for i in 0..4 {
-        s[4 * i..4 * i + 4].copy_from_slice(&w[i].to_le_bytes());
+/// Rotate the 4 bytes of every column (each 4-bit nibble of a lane) so that position r takes
+/// position (r + k) mod 4.
+#[inline(always)]
+fn col_rot(x: u128, k: u32) -> u128 {
+    let lo = rep16(0x1111) * (0xF >> k) as u128; // nibble positions 0..3-k
+    let hi = rep16(0x1111) * ((0xF << (4 - k)) & 0xF) as u128; // positions 4-k..3
+    ((x >> k) & lo) | ((x << (4 - k)) & hi)
+}
+
+/// Multiply every byte by 2 in GF(2^8)/0x11B, on planes.
+#[inline(always)]
+fn xtime(a: &Planes) -> Planes {
+    [a[7], a[0] ^ a[7], a[1], a[2] ^ a[7], a[3] ^ a[7], a[4], a[5], a[6]]
+}
+
+/// MixColumns, circ(2,3,1,1): out_r = 2 a_r + 3 a_{r+1} + a_{r+2} + a_{r+3} within each column.
+#[inline(always)]
+fn mix_columns(p: &mut Planes) {
+    let b = xtime(p);
+    for j in 0..8 {
+        let a = p[j];
+        p[j] = b[j] ^ col_rot(b[j], 1) ^ col_rot(a, 1) ^ col_rot(a, 2) ^ col_rot(a, 3);
     }
 }
 
-/// WordMix rotation constants, chosen by search (cryptanalysis, round 1) to raise the byte
-/// branch number of BytePermute+WordMix. Proven (examples/linear.rs, exhaustive over <= 3
-/// active bytes in both directions): differential and linear branch number = 8 exactly.
-/// The v0.1 constants gave 2.
-const MIX_ROT: [u32; 8] = [26, 23, 30, 27, 19, 7, 6, 22];
-const MIX_PASSES: usize = 2;
-
-/// Invertible linear word mix (each step XORs a word with rotations of *other* words).
-fn mix(s: &mut [u8; 16]) {
-    let r = MIX_ROT;
-    let mut w = words(s);
-    for _ in 0..MIX_PASSES {
-        w[0] ^= w[1].rotate_left(r[0]) ^ w[3].rotate_left(r[1]);
-        w[1] ^= w[2].rotate_left(r[2]) ^ w[0].rotate_left(r[3]);
-        w[2] ^= w[3].rotate_left(r[4]) ^ w[1].rotate_left(r[5]);
-        w[3] ^= w[0].rotate_left(r[6]) ^ w[2].rotate_left(r[7]);
-    }
-    unwords(w, s);
-}
-
-fn inv_mix(s: &mut [u8; 16]) {
-    let r = MIX_ROT;
-    let mut w = words(s);
-    for _ in 0..MIX_PASSES {
-        w[3] ^= w[0].rotate_left(r[6]) ^ w[2].rotate_left(r[7]);
-        w[2] ^= w[3].rotate_left(r[4]) ^ w[1].rotate_left(r[5]);
-        w[1] ^= w[2].rotate_left(r[2]) ^ w[0].rotate_left(r[3]);
-        w[0] ^= w[1].rotate_left(r[0]) ^ w[3].rotate_left(r[1]);
-    }
-    unwords(w, s);
-}
-
-fn permute(s: &mut [u8; 16]) {
-    let src = *s;
-    for i in 0..16 {
-        s[i] = src[PERM[i]];
+/// The inverse of MixColumns is MixColumns^3, since circ(2,3,1,1) has order 4 (tested).
+fn inv_mix_columns(p: &mut Planes) {
+    for _ in 0..3 {
+        mix_columns(p);
     }
 }
 
-fn inv_permute(s: &mut [u8; 16]) {
-    let src = *s;
-    for i in 0..16 {
-        s[PERM[i]] = src[i];
+/// Bit moves within each 16-bit lane that realise output byte i <- input byte 5i mod 16:
+/// (shift, mask of destination positions). Positive shift = right shift of the source.
+const PERM_MOVES: [(i32, u128); 7] = {
+    let deltas = [0i32, 4, 8, 12, -4, -8, -12];
+    let mut out = [(0i32, 0u128); 7];
+    let mut d = 0;
+    while d < 7 {
+        let mut m = 0u16;
+        let mut i = 0;
+        while i < 16 {
+            if (5 * i) % 16 - i == deltas[d] {
+                m |= 1 << i;
+            }
+            i += 1;
+        }
+        out[d] = (deltas[d], rep16(m));
+        d += 1;
     }
+    out
+};
+
+#[inline(always)]
+fn permute_planes(p: &mut Planes) {
+    for plane in p.iter_mut() {
+        let x = *plane;
+        let mut y = 0u128;
+        for &(d, m) in PERM_MOVES.iter() {
+            y |= if d >= 0 { x >> d } else { x << -d } & m;
+        }
+        *plane = y;
+    }
+}
+
+#[inline(always)]
+fn inv_permute_planes(p: &mut Planes) {
+    for plane in p.iter_mut() {
+        let x = *plane;
+        let mut y = 0u128;
+        for &(d, m) in PERM_MOVES.iter() {
+            // forward moved bits from (dst + d) to dst; undo by moving dst back to dst + d
+            let src_mask = if d >= 0 { m << d } else { m >> -d };
+            y |= if d >= 0 { (x & m) << d } else { (x & m) >> -d } & src_mask;
+        }
+        *plane = y;
+    }
+}
+
+#[inline(always)]
+fn sub_planes(p: &mut Planes) {
+    *p = bs_affine(&bs_inv(p));
+}
+
+#[inline(always)]
+fn inv_sub_planes(p: &mut Planes) {
+    *p = bs_inv(&bs_inv_affine(p));
+}
+
+#[inline(always)]
+fn add_key(p: &mut Planes, k: &Planes) {
+    p.iter_mut().zip(k).for_each(|(x, y)| *x ^= y);
+}
+
+/// Key-less round on planes: SubBytes, BytePermute, MixColumns.
+#[inline(always)]
+fn round_nokey(p: &mut Planes) {
+    sub_planes(p);
+    permute_planes(p);
+    mix_columns(p);
+}
+
+fn single_to_planes(b: &[u8; 16]) -> Planes {
+    let mut blocks = [[0u8; 16]; BATCH];
+    blocks[0] = *b;
+    to_planes(&blocks)
+}
+
+fn single_from_planes(p: &Planes) -> [u8; 16] {
+    let mut blocks = [[0u8; 16]; BATCH];
+    from_planes(p, &mut blocks);
+    blocks[0]
 }
 
 pub struct Hc640 {
     rk: [[u8; BLOCK]; ROUNDS + 1],
+    /// Round keys pre-bitsliced and replicated into all 8 lanes.
+    rkp: [Planes; ROUNDS + 1],
 }
 
 impl Hc640 {
     /// Key schedule: a 256-bit Feistel network whose round function F is two key-less
-    /// HC640 rounds (SubBytes, BytePermute, WordMix) plus a per-round constant:
+    /// HC640 rounds (SubBytes, BytePermute, MixColumns) plus a per-round constant:
     ///   (A, B) <- (B ^ F(F(A ^ RC_r)), A);  rk[r] = A
     /// Replaces the v0.1 XOR-chain schedule, whose round keys only ever reached ~39%
     /// change from a 1-bit key flip (cryptanalysis, round 1).
@@ -232,17 +310,17 @@ impl Hc640 {
             let rc = 0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C834u128.wrapping_mul(r as u128 + 1);
             let mut t = a;
             xor(&mut t, &rc.to_le_bytes());
-            for _ in 0..2 {
-                sub_bytes(&mut t);
-                permute(&mut t);
-                mix(&mut t);
-            }
+            let mut tp = single_to_planes(&t);
+            round_nokey(&mut tp);
+            round_nokey(&mut tp);
+            let mut t = single_from_planes(&tp);
             xor(&mut t, &b);
             b = a;
             a = t;
             *out = a;
         }
-        Hc640 { rk }
+        let rkp = core::array::from_fn(|r| to_planes(&[rk[r]; BATCH]));
+        Hc640 { rk, rkp }
     }
 
     /// Encrypts 8 independent blocks at once (the fast path; CTR uses this).
@@ -254,15 +332,13 @@ impl Hc640 {
     #[doc(hidden)]
     pub fn encrypt_blocks_reduced(&self, blocks: &mut [[u8; BLOCK]; BATCH], rounds: usize) {
         assert!(rounds <= ROUNDS);
+        let mut p = to_planes(blocks);
         for r in 0..rounds {
-            blocks.iter_mut().for_each(|b| xor(b, &self.rk[r]));
-            sub_bytes_batch(blocks);
-            for b in blocks.iter_mut() {
-                permute(b);
-                mix(b);
-            }
+            add_key(&mut p, &self.rkp[r]);
+            round_nokey(&mut p);
         }
-        blocks.iter_mut().for_each(|b| xor(b, &self.rk[rounds]));
+        add_key(&mut p, &self.rkp[rounds]);
+        from_planes(&p, blocks);
     }
 
     /// Round keys, for cryptanalysis only.
@@ -271,11 +347,13 @@ impl Hc640 {
         &self.rk
     }
 
-    /// The round's linear layer (BytePermute then WordMix), for cryptanalysis only.
+    /// The round's linear layer (BytePermute then MixColumns), for cryptanalysis only.
     #[doc(hidden)]
     pub fn linear_layer(b: &mut [u8; BLOCK]) {
-        permute(b);
-        mix(b);
+        let mut p = single_to_planes(b);
+        permute_planes(&mut p);
+        mix_columns(&mut p);
+        *b = single_from_planes(&p);
     }
 
     /// The S-box applied to one byte, for cryptanalysis only.
@@ -287,15 +365,15 @@ impl Hc640 {
     }
 
     pub fn decrypt_blocks(&self, blocks: &mut [[u8; BLOCK]; BATCH]) {
-        blocks.iter_mut().for_each(|b| xor(b, &self.rk[ROUNDS]));
+        let mut p = to_planes(blocks);
+        add_key(&mut p, &self.rkp[ROUNDS]);
         for r in (0..ROUNDS).rev() {
-            for b in blocks.iter_mut() {
-                inv_mix(b);
-                inv_permute(b);
-            }
-            inv_sub_bytes_batch(blocks);
-            blocks.iter_mut().for_each(|b| xor(b, &self.rk[r]));
+            inv_mix_columns(&mut p);
+            inv_permute_planes(&mut p);
+            inv_sub_planes(&mut p);
+            add_key(&mut p, &self.rkp[r]);
         }
+        from_planes(&p, blocks);
     }
 
     pub fn encrypt_block(&self, b: &mut [u8; BLOCK]) {
@@ -377,22 +455,60 @@ mod tests {
         assert_eq!(batch, orig);
     }
 
-    /// Regression guard for the v0.1 flaw (branch number 2): every 1-active-byte input must
-    /// give at least 12 active bytes in+out of the linear layer.
+    fn gmul(mut a: u8, mut b: u8) -> u8 {
+        let mut p = 0;
+        while b != 0 {
+            if b & 1 != 0 {
+                p ^= a;
+            }
+            a = if a & 0x80 != 0 { (a << 1) ^ 0x1B } else { a << 1 };
+            b >>= 1;
+        }
+        p
+    }
+
+    /// Plain byte-wise reference for the v3 linear layer.
+    fn reference_linear(x: &[u8; 16]) -> [u8; 16] {
+        let p: [u8; 16] = core::array::from_fn(|i| x[(5 * i) % 16]);
+        core::array::from_fn(|i| {
+            let (c, r) = (i / 4, i % 4);
+            let a = |k: usize| p[4 * c + (r + k) % 4];
+            gmul(a(0), 2) ^ gmul(a(1), 3) ^ a(2) ^ a(3)
+        })
+    }
+
     #[test]
-    fn linear_layer_branch_number() {
+    fn bitsliced_linear_layer_matches_reference() {
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        for _ in 0..2000 {
+            let x: [u8; 16] = core::array::from_fn(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed as u8
+            });
+            let mut y = x;
+            Hc640::linear_layer(&mut y);
+            assert_eq!(y, reference_linear(&x));
+        }
+    }
+
+    /// Wide-trail property: one active byte reaches exactly one column (4 active bytes), so the
+    /// 2-round branch through a column is 5 (MDS), and every column's 4 bytes are spread to 4
+    /// different columns by the byte permutation.
+    #[test]
+    fn linear_layer_mds_branch() {
         for i in 0..16 {
             for v in 1..=255u8 {
                 let mut x = [0u8; 16];
                 x[i] = v;
                 Hc640::linear_layer(&mut x);
-                let active = 1 + x.iter().filter(|&&b| b != 0).count();
-                assert!(active >= 12, "byte {i} = {v:#04x} gives only {active} active bytes");
+                assert_eq!(x.iter().filter(|&&b| b != 0).count(), 4, "byte {i} = {v:#04x}");
             }
         }
     }
 
-    /// Fixed known-answer vector for HC640 v2 (round-2 fixes: new WordMix, Feistel key schedule).
+    /// Fixed known-answer vector for HC640 v3 (MixColumns linear layer).
     #[test]
     fn known_answer() {
         let key: [u8; 32] = core::array::from_fn(|i| i as u8);
@@ -402,18 +518,28 @@ mod tests {
             c.encrypt_block(&mut b);
         }
         let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
-        assert_eq!(hex, "c7393d2ec18d0cc822f32cd761067f9f");
+        assert_eq!(hex, KAT_V3);
     }
+
+    const KAT_V3: &str = "0b767535645aa43116927b60d6d82dbf";
 
     #[test]
     fn layers_invert() {
-        let mut s: [u8; 16] = core::array::from_fn(|i| (i * 37 + 11) as u8);
-        let orig = s;
-        mix(&mut s);
-        inv_mix(&mut s);
-        permute(&mut s);
-        inv_permute(&mut s);
-        assert_eq!(s, orig);
+        let blocks: [[u8; 16]; BATCH] = core::array::from_fn(|b| core::array::from_fn(|i| (b * 16 + i * 37 + 11) as u8));
+        let orig = to_planes(&blocks);
+        let mut p = orig;
+        mix_columns(&mut p);
+        inv_mix_columns(&mut p);
+        assert_eq!(p, orig);
+        permute_planes(&mut p);
+        assert_ne!(p, orig);
+        inv_permute_planes(&mut p);
+        assert_eq!(p, orig);
+        // MixColumns has order 4
+        for _ in 0..4 {
+            mix_columns(&mut p);
+        }
+        assert_eq!(p, orig);
     }
 
     #[test]
@@ -449,5 +575,46 @@ mod tests {
         }
         let ratio = total as f64 / n as f64;
         assert!((0.48..0.52).contains(&ratio), "avalanche ratio {ratio}");
+    }
+}
+
+#[cfg(test)]
+mod profile {
+    use super::*;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    /// Where does a round's time go? `cargo test --release --lib profile -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn round_cost_breakdown() {
+        const N: u32 = 200_000;
+        let mut blocks: [[u8; 16]; BATCH] = core::array::from_fn(|b| core::array::from_fn(|i| (b * 16 + i) as u8));
+        let t = |name: &str, f: &mut dyn FnMut()| {
+            let s = Instant::now();
+            for _ in 0..N {
+                f();
+            }
+            let ns = s.elapsed().as_nanos() as f64 / N as f64;
+            println!("{name:<28} {ns:8.1} ns per 8 blocks");
+            ns
+        };
+        let mut p = to_planes(&blocks);
+        let a = t("to_planes", &mut || p = black_box(to_planes(black_box(&blocks))));
+        let b = t("bs_inv (tower field)", &mut || p = black_box(bs_inv(black_box(&p))));
+        let c = t("bs_affine", &mut || p = black_box(bs_affine(black_box(&p))));
+        let d = t("from_planes", &mut || from_planes(black_box(&p), &mut blocks));
+        let e = t("permute + MixColumns (planes)", &mut || {
+            permute_planes(&mut p);
+            mix_columns(&mut p);
+            black_box(&p);
+        });
+        // v3: transposes happen once per 16 rounds, not every round.
+        let total = (a + d) / 16.0 + b + c + e;
+        println!("one round                    {total:8.1} ns   -> 16 rounds = {:.0} ns per 8 blocks = {:.1} MB/s",
+            16.0 * total, 128.0 / (16.0 * total) * 1000.0);
+        for (n, v) in [("transposes", a + d), ("S-box math", b + c), ("linear layer", e)] {
+            println!("  {n:<14} {:5.1}%", 100.0 * v / total);
+        }
     }
 }

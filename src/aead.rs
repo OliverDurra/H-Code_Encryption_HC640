@@ -199,7 +199,7 @@ mod tests {
         let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
         assert_eq!(
             format!("{}{}", hex(&buf), hex(&tag)),
-            "b3146006459a26c3c0000e30241dfefddac8cf9f7a9bd75ba5c1dbfb7a42b2989dbd3714f9843ab01f47d04543"
+            "b3955f26749bc976c21d1a59cfdc07aceafd1a8d0652f704edca0cd00872954081daa12a647823163ac85115dc"
         );
     }
 

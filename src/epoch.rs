@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
 const BUNDLE_PREFIX: &str = "HC640-EPOCH-1:";
-const SECRET_PREFIX: &str = "HC640-EPOCH-SECRET-1:";
+const SECRET_PREFIX: &str = "HC640-EPOCH-SECRET-2:"; // v2: HC640 cipher v3
 const SIGN_LABEL: &[u8] = b"HC640 epoch v1";
 const STORE_LABEL: &[u8] = b"HC640 epoch store v1";
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;

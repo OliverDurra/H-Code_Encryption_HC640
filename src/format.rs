@@ -46,7 +46,7 @@ use argon2::{Algorithm, Argon2, Params, Version};
 
 pub const MAGIC: &str = "HC640:";
 pub const MAGIC_ASCII: &str = "HC640A:";
-pub const VERSION: u8 = 8; // v8: fingerprints cover the whole public key
+pub const VERSION: u8 = 9; // v9: HC640 cipher v3 (MixColumns, tower-field S-box)
 pub const SALT: usize = 16;
 
 const KDF_RAW: u8 = 0;
@@ -369,7 +369,7 @@ pub fn open_verified(secret: Secret, syms: &[Symbol], from: Option<&pq::PublicKe
         return Err("message too short".into());
     }
     if msg[0] != VERSION {
-        return Err(format!("unsupported HC640 version {} (expected {VERSION})", msg[0]));
+        return Err(format!("unsupported HC640 version {} (expected {VERSION}){}", msg[0], if msg[0] < VERSION { "; it was made by an older HC640 (cipher v2) and can't be opened by this version" } else { "" }));
     }
     let header = 2 + kdf_params_len(msg[1], msg.get(2).copied()).ok_or_else(|| format!("unknown key type {}", msg[1]))?;
     let master = kdf_open(msg.get(1..header).ok_or("message too short")?, secret)?;
