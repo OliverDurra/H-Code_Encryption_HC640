@@ -84,6 +84,31 @@ Each added round costs an attacker ~44 bits of correlation.
 
 **Overall margin after round 3:** best known distinguisher = 3 rounds (linear) → **13 of 16 (81%)**.
 
+## Round 4: SAT-solver proofs of active S-boxes (tooling and raw logs: `proof/`)
+
+Method: a bit-exact model of the linear layer (native XOR constraints in CryptoMiniSat) with a relaxed
+S-box. A zero input gives zero output, and a non-zero input may give any non-zero output, which is more
+freedom than the real S-box allows, so the bounds hold for HC640. The solver answers "is there a trail
+with ≤ K active S-boxes?"; UNSAT is a proof of ≥ K+1. Already-proven facts (≥ 1 per round, ≥ 8 per 2
+rounds) are added as redundant constraints to speed it up.
+
+| Rounds | Differential trails | Linear trails | Status |
+|---|---|---|---|
+| 2 | **= 8** (SAT witness at 8) | **= 8** | matches the exhaustive branch-number proof (model validated) |
+| 3 | **≥ 12** proven | **≥ 12** proven | solver still running for higher K |
+
+What the 3-round result gives, combined with the 2-round bound:
+
+| Rounds | Proven minimum active S-boxes | Differential trail probability | Linear trail correlation |
+|---|---|---|---|
+| 4 | ≥ 16 (2 × 8) | ≤ 2^-96 | ≤ 2^-48 |
+| 5 | ≥ 20 (12 + 8) | ≤ 2^-120 | ≤ 2^-60 |
+| 6 | ≥ 24 | ≤ 2^-144, below 2^-128 | ≤ 2^-72, below 2^-64 |
+
+The single-trail proof still lands at 6 rounds. To bring it down to 5, the 3-round bound has to reach 14,
+or a direct 5-round run has to prove ≥ 22. Each further step costs the solver about 2–4× more time, so
+those runs are next.
+
 ## What this does NOT prove
 
 - **Linear hulls:** many trails with the same in/out masks can add up to a correlation above the
@@ -100,7 +125,7 @@ Each added round costs an attacker ~44 bits of correlation.
 ## Next steps
 
 1. ~~Linear test with multi-bit masks.~~ Done (round 3).
-2. MILP/SAT search for the exact minimum active S-boxes over 3–5 rounds, which would tighten the
-   proven 6-round bound to fewer rounds.
+2. SAT bounds: 3 rounds ≥ 12 proven (round 4). Continue to the exact 3-round minimum, then 4–5 rounds,
+   to bring the 6-round single-trail proof down to 5.
 3. Impossible-differential and boomerang search on 3–5 rounds.
 4. Publish the spec and invite others to break it. That's the test that counts.

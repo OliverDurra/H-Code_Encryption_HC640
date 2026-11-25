@@ -1,0 +1,4 @@
+linear       2 rounds: K=  8 SAT (0.3s)   -> minimum = 8 (relaxed). Active pattern per round: ..x....xx....x.. xxxx............
+linear       3 rounds: K=  9 UNSAT (14.5s) -> PROVEN >= 10 active S-boxes
+linear       3 rounds: K= 10 UNSAT (52.7s) -> PROVEN >= 11 active S-boxes
+linear       3 rounds: K= 11 UNSAT (122.1s) -> PROVEN >= 12 active S-boxes

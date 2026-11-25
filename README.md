@@ -1,18 +1,77 @@
 # H-Code Encryption — HC640
 
-> **Experimental.** HC640 is a home-grown cipher. It has had no outside review. Do not use it to protect real data.
+**Post-quantum encryption for messages and files, with human-friendly key verification.**
 
-The goal: **XHC640-Poly1305** as a successor to XChaCha20-Poly1305, inside a hybrid post-quantum stack.
-By default it runs as a **cascade** with XChaCha20-Poly1305, so a break in either cipher alone doesn't expose the data.
+HC640 encrypts so that even a future quantum computer can't read it. It pairs the new NIST
+post-quantum standards with today's proven methods, so an attacker has to break both. Around that
+core it adds things most encryption tools leave out: keys you verify by reading words aloud, a
+spy-style challenge phrase with a duress code, and short-lived keys so a stolen key can't unlock old
+messages. Output can be HC640's own 640-hieroglyph alphabet, or plain ASCII.
+
+> **Status: experimental, not yet independently audited.** The default mode stacks HC640's own cipher
+> with the vetted XChaCha20-Poly1305, so the data stays safe even if HC640's cipher turns out weak.
+> Don't rely on `--suite hc640` (HC640's cipher alone) for anything that matters.
+
+## At a glance
 
 ```
-  cascade (default)           XChaCha20-Poly1305 (inner) → XHC640-Poly1305 (outer), independent keys
-                              or --suite hc640: XHC640-Poly1305 only
-+ ML-KEM-1024 + X25519        (hybrid key exchange, NIST category 5)
-+ ML-DSA-65 + Ed25519         (hybrid signatures, NIST category 3)
-+ Argon2id                    (password keys)
-→ output: 640-hieroglyph text (default) or ASCII (Base64url)
+  data
+   → sign            ML-DSA-65 + Ed25519        (who sent it; both must verify)
+   → key exchange    ML-KEM-1024 + X25519       (post-quantum, NIST category 5; both must break)
+   → encrypt         XChaCha20-Poly1305  +  XHC640-Poly1305   (two ciphers, independent keys)
+   → output          640 hieroglyphs  |  ASCII  |  binary stream for large files
 ```
+
+| Feature | What it gives you |
+|---|---|
+| Post-quantum hybrid | ML-KEM-1024 and ML-DSA-65 (NIST FIPS 203/204), each paired with a classical algorithm |
+| Cipher cascade | XChaCha20-Poly1305 inside HC640's own XHC640-Poly1305; both must be broken |
+| Spoken fingerprints | `idea · able · design · steel …`: read keys aloud instead of comparing hex |
+| Challenge and countersign | Verify that someone's key is really theirs, on a call |
+| Pairing and duress | A fresh challenge phrase every call, plus a duress answer that silently signals coercion |
+| Forward secrecy | Weekly signed epoch keys; deleted keys make past messages unreadable even with the identity key |
+| Practical | Multiple recipients (up to 64), large files in constant memory, passphrase-protected keys |
+
+### How it differs from plain ChaCha20
+
+ChaCha20-Poly1305 is a cipher: it scrambles data with a key you already share. HC640 is a complete tool,
+and it uses XChaCha20 inside.
+
+| | ChaCha20-Poly1305 alone | HC640 |
+|---|---|---|
+| Gets the key to the other person | no (needs something else) | yes, post-quantum (ML-KEM-1024 + X25519) |
+| Proves who sent it | no | yes (ML-DSA-65 + Ed25519) |
+| Ciphers protecting the data | one | two (XChaCha20 + HC640) |
+| Checks you have the right person's key | no | spoken fingerprints, challenge/countersign |
+| Duress signal, forward secrecy | no | yes |
+| Several recipients, large files, passwords | no | yes |
+| Speed | ~1 GB/s | ~13 MB/s (HC640's cipher is the bottleneck) |
+| Track record | 15+ years; WireGuard, TLS, Signal | new; not yet audited |
+
+### Assurance so far
+
+- **Cryptanalysis of HC640's cipher:** found and fixed two design flaws. The best generic attack
+  reaches 3 of 16 rounds. A SAT solver proves every 3-round trail has ≥ 12 active S-boxes
+  ([docs/CRYPTANALYSIS.md](docs/CRYPTANALYSIS.md), [proof/](proof/)).
+- **Test vectors:** 2,044 Wycheproof cases plus RFC/FIPS vectors for every standard primitive.
+- **Fuzzing:** 11 libFuzzer targets over every parser of untrusted input; found and fixed two bugs.
+- **Constant-time:** HC640's cipher has no lookup tables, checked with a timing-leak test.
+- **Not done yet:** independent audit, and closing HC640's speed gap (needs a cipher redesign).
+
+## Quick start
+
+```sh
+cargo build --release
+B=./target/release/hc640
+
+$B pq-keygen alice                     # alice.pub (share) + alice.sec (passphrase-protected)
+$B pq-keygen bob
+$B fingerprint alice.pub               # read the words to Alice to check you have her real key
+echo "hello" | $B encrypt --to bob.pub --sign alice.sec > msg.txt
+$B decrypt --identity bob.sec --from alice.pub < msg.txt
+```
+
+A one-page summary is in [docs/OVERVIEW.md](docs/OVERVIEW.md). The sections below cover each feature in detail.
 
 ## Design
 
@@ -274,7 +333,8 @@ Measured on this machine (`cargo run --release --example bench`):
 - **Constant-time:** by construction, checked with a dudect-style timing test. That test is not proof;
   re-check on each platform.
 - **Cryptanalysis:** round 1 found two flaws (weak mixing layer, weak key schedule); both are fixed.
-  The best attack found reaches 3 of 16 rounds, and single trails over 6+ rounds are provably out of reach.
+  The best attack found reaches 3 of 16 rounds. Every 3-round trail is proven (by SAT solver) to have
+  ≥ 12 active S-boxes, and single trails over 6+ rounds are provably out of reach.
   See [docs/CRYPTANALYSIS.md](docs/CRYPTANALYSIS.md).
 
 ## Fuzzing
@@ -307,8 +367,10 @@ HMAC-SHA256) plus RFC/FIPS vectors for SHA-256, X25519, Poly1305, Argon2id and E
 HC640's own policy on the hostile cases. That found one gap, now fixed: `.pub` files with a low-order
 X25519 key used to load, and only failed at encryption time. Sources and SHA-256s: `tests/vectors/README.md`.
 
-## Known gaps (from comparing with DataLock)
+## Known gaps
 
 - Text-form messages (glyph/ASCII) are still held in memory; use `--style binary` for large files.
 - No hardware key storage (DataLock has PKCS#11; TPM is a design target there too).
 - Memory wiping is best effort: copies the compiler or OS makes (swap, registers) aren't covered.
+- No independent security audit yet.
+- HC640's cipher is 30–80× slower than ChaCha20; closing that needs a redesign, not tuning.
