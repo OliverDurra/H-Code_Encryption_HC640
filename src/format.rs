@@ -1,14 +1,17 @@
 //! HC640 message container and renderers.
 //!
-//! Binary (v2):  version (1) || nonce (12) || ciphertext || tag (32)
+//! Binary (v3):
+//!   version (1) || kdf (1) || [kdf params] || nonce (12) || ciphertext || tag (32)
 //!
-//! Tamper detection: encrypt-then-MAC with HMAC-SHA256 over version||nonce||ciphertext.
-//! The tag is checked in constant time *before* anything is decrypted.
-//! Separate encryption and MAC keys are derived from the 256-bit master key:
-//!   enc_key = HMAC-SHA256(master, "HC640 v2 enc")
-//!   mac_key = HMAC-SHA256(master, "HC640 v2 mac")
-//! HMAC-SHA256 is a vetted primitive, so integrity does not depend on the
-//! (unreviewed) HC640 cipher being strong.
+//!   kdf = 0  raw 256-bit key, no params
+//!   kdf = 1  Argon2id password key: m_cost KiB (u32 BE) || t_cost (u32 BE) || lanes (1) || salt (16)
+//!
+//! Everything before the tag (including the KDF params) is covered by the MAC.
+//!
+//! Tamper detection: encrypt-then-MAC with HMAC-SHA256, checked in constant time
+//! *before* anything is decrypted. Subkeys from the 256-bit master key:
+//!   enc_key = HMAC-SHA256(master, "HC640 v3 enc")
+//!   mac_key = HMAC-SHA256(master, "HC640 v3 mac")
 //!
 //! Then the binary is glyph-encoded and rendered as:
 //!   text  — "HC640:" followed by hieroglyphs
@@ -17,20 +20,52 @@
 use crate::cipher::{Hc640, KEY};
 use crate::ctr::{self, NONCE};
 use crate::glyph::{self, Symbol};
+use argon2::{Algorithm, Argon2, Params, Version};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
 
 pub const MAGIC: &str = "HC640:";
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
 pub const TAG: usize = 32;
-const HEADER: usize = 1 + NONCE;
+pub const SALT: usize = 16;
+
+const KDF_RAW: u8 = 0;
+const KDF_ARGON2ID: u8 = 1;
+const ARGON_PARAMS_LEN: usize = 4 + 4 + 1 + SALT;
+
+/// Upper bounds accepted when *decrypting*, so a hostile message can't make us
+/// allocate huge memory or spin for minutes.
+const MAX_M_COST_KIB: u32 = 1 << 20; // 1 GiB
+const MAX_T_COST: u32 = 16;
+const MAX_LANES: u8 = 16;
 
 #[derive(Clone, Copy)]
 pub enum Style {
     Text,
     Html,
+}
+
+/// Argon2id cost settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KdfParams {
+    pub m_cost_kib: u32,
+    pub t_cost: u32,
+    pub lanes: u8,
+}
+
+impl Default for KdfParams {
+    /// 64 MiB, 3 passes, 1 lane — above OWASP's Argon2id minimum (19 MiB, 2 passes).
+    fn default() -> Self {
+        KdfParams { m_cost_kib: 64 * 1024, t_cost: 3, lanes: 1 }
+    }
+}
+
+/// How the caller supplies the secret.
+pub enum Secret<'a> {
+    Key(&'a [u8; KEY]),
+    Password(&'a [u8]),
 }
 
 fn hmac(key: &[u8], data: &[u8]) -> HmacSha256 {
@@ -39,39 +74,104 @@ fn hmac(key: &[u8], data: &[u8]) -> HmacSha256 {
     m
 }
 
-fn derive_keys(master: &[u8; KEY]) -> ([u8; KEY], [u8; KEY]) {
-    let enc = hmac(master, b"HC640 v2 enc").finalize().into_bytes().into();
-    let mac = hmac(master, b"HC640 v2 mac").finalize().into_bytes().into();
+fn derive_subkeys(master: &[u8; KEY]) -> ([u8; KEY], [u8; KEY]) {
+    let enc = hmac(master, b"HC640 v3 enc").finalize().into_bytes().into();
+    let mac = hmac(master, b"HC640 v3 mac").finalize().into_bytes().into();
     (enc, mac)
 }
 
-pub fn seal(key: &[u8; KEY], nonce: &[u8; NONCE], plaintext: &[u8]) -> Vec<Symbol> {
-    let (enc, mac) = derive_keys(key);
-    let mut msg = Vec::with_capacity(HEADER + plaintext.len() + TAG);
-    msg.push(VERSION);
-    msg.extend_from_slice(nonce);
-    msg.extend_from_slice(plaintext);
-    ctr::apply(&Hc640::new(&enc), nonce, &mut msg[HEADER..]);
-    let tag = hmac(&mac, &msg).finalize().into_bytes();
-    msg.extend_from_slice(&tag);
-    glyph::bytes_to_symbols(&msg)
+pub fn password_to_key(password: &[u8], salt: &[u8; SALT], p: KdfParams) -> Result<[u8; KEY], String> {
+    let params = Params::new(p.m_cost_kib, p.t_cost, p.lanes as u32, Some(KEY))
+        .map_err(|e| format!("bad Argon2id parameters: {e}"))?;
+    let mut out = [0u8; KEY];
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(password, salt, &mut out)
+        .map_err(|e| format!("Argon2id failed: {e}"))?;
+    Ok(out)
 }
 
-pub fn open(key: &[u8; KEY], syms: &[Symbol]) -> Result<Vec<u8>, String> {
-    const AUTH_FAIL: &str = "authentication failed: wrong key or message was tampered with";
+/// Encrypt. `salt` and `kdf` are only used for `Secret::Password`.
+pub fn seal(
+    secret: Secret,
+    nonce: &[u8; NONCE],
+    salt: &[u8; SALT],
+    kdf: KdfParams,
+    plaintext: &[u8],
+) -> Result<Vec<Symbol>, String> {
+    let mut msg = vec![VERSION];
+    let master = match secret {
+        Secret::Key(k) => {
+            msg.push(KDF_RAW);
+            *k
+        }
+        Secret::Password(pw) => {
+            msg.push(KDF_ARGON2ID);
+            msg.extend_from_slice(&kdf.m_cost_kib.to_be_bytes());
+            msg.extend_from_slice(&kdf.t_cost.to_be_bytes());
+            msg.push(kdf.lanes);
+            msg.extend_from_slice(salt);
+            password_to_key(pw, salt, kdf)?
+        }
+    };
+    let (enc, mac) = derive_subkeys(&master);
+    msg.extend_from_slice(nonce);
+    let body = msg.len();
+    msg.extend_from_slice(plaintext);
+    ctr::apply(&Hc640::new(&enc), nonce, &mut msg[body..]);
+    let tag = hmac(&mac, &msg).finalize().into_bytes();
+    msg.extend_from_slice(&tag);
+    Ok(glyph::bytes_to_symbols(&msg))
+}
+
+/// True if the message needs a password (vs. a raw key).
+pub fn needs_password(syms: &[Symbol]) -> Result<bool, String> {
+    let msg = glyph::symbols_to_bytes(syms)?;
+    match msg.get(..2) {
+        Some([VERSION, KDF_RAW]) => Ok(false),
+        Some([VERSION, KDF_ARGON2ID]) => Ok(true),
+        Some([VERSION, k]) => Err(format!("unknown key type {k}")),
+        Some([v, _]) => Err(format!("unsupported HC640 version {v} (expected {VERSION})")),
+        _ => Err("message too short".into()),
+    }
+}
+
+pub fn open(secret: Secret, syms: &[Symbol]) -> Result<Vec<u8>, String> {
+    const AUTH_FAIL: &str = "authentication failed: wrong key/password or message was tampered with";
     let mut msg = glyph::symbols_to_bytes(syms).map_err(|_| AUTH_FAIL)?;
-    if msg.len() < HEADER + TAG {
+    if msg.len() < 2 {
         return Err("message too short".into());
     }
     if msg[0] != VERSION {
         return Err(format!("unsupported HC640 version {} (expected {VERSION})", msg[0]));
     }
-    let (enc, mac) = derive_keys(key);
+    let (master, header) = match (msg[1], secret) {
+        (KDF_RAW, Secret::Key(k)) => (*k, 2),
+        (KDF_ARGON2ID, Secret::Password(pw)) => {
+            let p = msg.get(2..2 + ARGON_PARAMS_LEN).ok_or("message too short")?;
+            let kdf = KdfParams {
+                m_cost_kib: u32::from_be_bytes(p[0..4].try_into().unwrap()),
+                t_cost: u32::from_be_bytes(p[4..8].try_into().unwrap()),
+                lanes: p[8],
+            };
+            if kdf.m_cost_kib > MAX_M_COST_KIB || kdf.t_cost > MAX_T_COST || kdf.lanes > MAX_LANES {
+                return Err("message asks for unreasonably expensive password hashing; refusing".into());
+            }
+            let salt: [u8; SALT] = p[9..].try_into().unwrap();
+            (password_to_key(pw, &salt, kdf)?, 2 + ARGON_PARAMS_LEN)
+        }
+        (KDF_RAW, Secret::Password(_)) => return Err("this message was encrypted with a key, not a password".into()),
+        (KDF_ARGON2ID, Secret::Key(_)) => return Err("this message was encrypted with a password, not a key".into()),
+        (k, _) => return Err(format!("unknown key type {k}")),
+    };
+    if msg.len() < header + NONCE + TAG {
+        return Err("message too short".into());
+    }
+    let (enc, mac) = derive_subkeys(&master);
     let tag = msg.split_off(msg.len() - TAG);
     hmac(&mac, &msg).verify_slice(&tag).map_err(|_| AUTH_FAIL)?;
 
-    let nonce: [u8; NONCE] = msg[1..HEADER].try_into().unwrap();
-    let mut pt = msg.split_off(HEADER);
+    let nonce: [u8; NONCE] = msg[header..header + NONCE].try_into().unwrap();
+    let mut pt = msg.split_off(header + NONCE);
     ctr::apply(&Hc640::new(&enc), &nonce, &mut pt);
     Ok(pt)
 }
@@ -109,42 +209,73 @@ pub fn parse(input: &str) -> Result<Vec<Symbol>, String> {
 mod tests {
     use super::*;
 
+    const N: [u8; NONCE] = [8u8; NONCE];
+    const S: [u8; SALT] = [4u8; SALT];
+    /// Cheap params so tests run fast. Real use: KdfParams::default().
+    const FAST: KdfParams = KdfParams { m_cost_kib: 64, t_cost: 1, lanes: 1 };
+
+    fn seal_key(key: &[u8; 32], pt: &[u8]) -> Vec<Symbol> {
+        seal(Secret::Key(key), &N, &S, FAST, pt).unwrap()
+    }
+
     #[test]
-    fn seal_open_text() {
+    fn key_roundtrip_text() {
         let key = [9u8; 32];
-        let nonce = [3u8; 12];
         let pt = b"For God so loved the world - John 3:16";
-        let syms = seal(&key, &nonce, pt);
+        let syms = seal_key(&key, pt);
         let parsed = parse(&render(&syms, Style::Text)).unwrap();
         assert_eq!(parsed, syms);
-        assert_eq!(open(&key, &parsed).unwrap(), pt);
+        assert!(!needs_password(&parsed).unwrap());
+        assert_eq!(open(Secret::Key(&key), &parsed).unwrap(), pt);
+    }
+
+    #[test]
+    fn password_roundtrip() {
+        let pt = b"The Lord is my shepherd";
+        let syms = seal(Secret::Password(b"correct horse"), &N, &S, FAST, pt).unwrap();
+        assert!(needs_password(&syms).unwrap());
+        assert_eq!(open(Secret::Password(b"correct horse"), &syms).unwrap(), pt);
+        assert!(open(Secret::Password(b"wrong horse"), &syms).unwrap_err().contains("authentication failed"));
+        assert!(open(Secret::Key(&[0u8; 32]), &syms).is_err());
+    }
+
+    #[test]
+    fn salt_changes_ciphertext() {
+        let a = seal(Secret::Password(b"pw"), &N, &[1u8; SALT], FAST, b"x").unwrap();
+        let b = seal(Secret::Password(b"pw"), &N, &[2u8; SALT], FAST, b"x").unwrap();
+        assert_ne!(a, b);
     }
 
     #[test]
     fn wrong_key_rejected() {
-        let syms = seal(&[1u8; 32], &[0u8; 12], b"secret");
-        assert!(open(&[2u8; 32], &syms).unwrap_err().contains("authentication failed"));
+        let syms = seal_key(&[1u8; 32], b"secret");
+        assert!(open(Secret::Key(&[2u8; 32]), &syms).unwrap_err().contains("authentication failed"));
     }
 
     #[test]
     fn any_single_glyph_change_rejected() {
         let key = [5u8; 32];
-        let syms = seal(&key, &[8u8; 12], b"Thou shalt not tamper");
-        // Every glyph position must fail decoding or authentication.
+        let syms = seal_key(&key, b"Thou shalt not tamper");
         for i in 0..syms.len() {
             let mut t = syms.clone();
             t[i] = Symbol((t[i].0 + 1) % 640);
-            assert!(open(&key, &t).is_err(), "tamper at glyph {i} not detected");
+            assert!(open(Secret::Key(&key), &t).is_err(), "tamper at glyph {i} not detected");
+        }
+        let pw = seal(Secret::Password(b"pw"), &N, &S, FAST, b"Thou shalt not tamper").unwrap();
+        for i in 0..pw.len() {
+            let mut t = pw.clone();
+            t[i] = Symbol((t[i].0 + 1) % 640);
+            assert!(open(Secret::Password(b"pw"), &t).is_err(), "tamper at glyph {i} not detected");
         }
     }
 
     #[test]
     fn truncation_and_extension_rejected() {
         let key = [5u8; 32];
-        let syms = seal(&key, &[8u8; 12], b"hello");
-        assert!(open(&key, &syms[..syms.len() - 7]).is_err());
+        let syms = seal_key(&key, b"hello");
+        assert!(open(Secret::Key(&key), &syms[..syms.len() - 7]).is_err());
         let mut longer = syms.clone();
         longer.extend_from_slice(&syms[..7]);
-        assert!(open(&key, &longer).is_err());
+        assert!(open(Secret::Key(&key), &longer).is_err());
     }
 }

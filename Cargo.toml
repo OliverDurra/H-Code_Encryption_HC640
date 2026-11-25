@@ -6,9 +6,17 @@ description = "H-Code Encryption (HC640): experimental SPN cipher in CTR mode, o
 license = "MIT"
 
 [dependencies]
+argon2 = "0.5"
 getrandom = "0.2"
 hmac = "0.12"
+rpassword = "7"
 sha2 = "0.10"
 
 [profile.release]
+opt-level = 3
+
+# Argon2 is very slow unoptimized; keep it fast in debug/test builds.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
 opt-level = 3
