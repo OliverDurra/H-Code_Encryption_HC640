@@ -153,6 +153,15 @@ impl SecretKey {
         PublicKey { x: x25519(self.x, X25519_BASEPOINT_BYTES), ek: ek.to_bytes().to_vec(), verify }
     }
 
+    /// A key for sealing local data (e.g. pairing records) that only this identity can open.
+    pub fn storage_key(&self, label: &[u8]) -> [u8; 32] {
+        let mut sb = self.secret_bytes();
+        let mut m = Hmac::<Sha256>::new_from_slice(&sb).expect("any key length");
+        m.update(label);
+        sb.zeroize();
+        m.finalize().into_bytes().into()
+    }
+
     pub fn can_sign(&self) -> bool {
         self.sign.is_some()
     }

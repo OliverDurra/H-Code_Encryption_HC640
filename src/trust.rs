@@ -51,11 +51,36 @@ pub fn default_store() -> Option<PathBuf> {
     std::env::var("HOME").ok().map(|h| PathBuf::from(h).join(".hc640").join("trusted"))
 }
 
+/// Lines are "<fp-hex> <label>" (verified) or "<fp-hex> !COMPROMISED <label>" (duress received).
 pub fn is_trusted(store: &std::path::Path, fp: &[u8; FP_LEN]) -> bool {
     let want = hex(fp);
+    let text = std::fs::read_to_string(store).unwrap_or_default();
+    !is_compromised(store, fp) && text.lines().any(|l| l.split_whitespace().next() == Some(want.as_str()))
+}
+
+pub fn is_compromised(store: &std::path::Path, fp: &[u8; FP_LEN]) -> bool {
+    let want = hex(fp);
     std::fs::read_to_string(store)
-        .map(|s| s.lines().any(|l| l.split_whitespace().next() == Some(want.as_str())))
+        .map(|s| {
+            s.lines().any(|l| {
+                let mut it = l.split_whitespace();
+                it.next() == Some(want.as_str()) && it.next() == Some("!COMPROMISED")
+            })
+        })
         .unwrap_or(false)
+}
+
+pub fn mark_compromised(store: &std::path::Path, fp: &[u8; FP_LEN], label: &str) -> Result<(), String> {
+    use std::io::Write;
+    if is_compromised(store, fp) {
+        return Ok(());
+    }
+    if let Some(dir) = store.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(store).map_err(|e| format!("{}: {e}", store.display()))?;
+    let label: String = label.chars().filter(|c| !c.is_control()).collect();
+    writeln!(f, "{} !COMPROMISED {}", hex(fp), label).map_err(|e| e.to_string())
 }
 
 pub fn add_trusted(store: &std::path::Path, fp: &[u8; FP_LEN], label: &str) -> Result<(), String> {
@@ -131,6 +156,10 @@ mod tests {
         let l = list(&store);
         assert_eq!(l.len(), 1);
         assert_eq!(l[0].1, "aliceINJECTED"); // control chars stripped: one line per key
+        mark_compromised(&store, &fp(3), "duress").unwrap();
+        assert!(is_compromised(&store, &fp(3)) && !is_trusted(&store, &fp(3)));
+        add_trusted(&store, &fp(3), "re-add").unwrap();
+        assert!(!is_trusted(&store, &fp(3)), "re-verifying must not silently clear a compromise flag");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

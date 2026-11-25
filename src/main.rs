@@ -1,6 +1,7 @@
 use hc640::format::{self, KdfParams, KeyKind, Secret, Style, SALT};
 use hc640::pq;
 use hc640::suite::Suite;
+use hc640::pairing;
 use hc640::trust;
 use std::io::{Read, Write};
 use std::process::exit;
@@ -18,6 +19,16 @@ USAGE:
   hc640 phrase YOU.pub                  your challenge + countersign card (for when others verify you)
   hc640 verify THEM.pub [--answer WORDS] check someone's key by challenge and countersign, then trust it
   hc640 trusted                         list keys you have verified in person
+
+PAIRING (hotel key cards: a fresh spoken challenge every time, with a duress answer):
+  hc640 pair create NAME --to THEM.pub --identity YOU.sec [--valid-days N]   > invite.txt
+  hc640 pair accept NAME --from THEM.pub --identity YOU.sec                  < invite.txt
+  hc640 pair list | hc640 pair revoke NAME
+  hc640 challenge NAME --identity YOU.sec     give a fresh 4-word challenge, check the answer
+  hc640 respond NAME WORD WORD WORD WORD --identity YOU.sec
+        type your KEY passphrase for the normal answer, or your DURESS passphrase for the
+        duress answer. Both look identical; only the challenger's screen shows the difference.
+  --duress-passphrase-file PATH   set the duress passphrase from a file (pair create/accept)
   hc640 encrypt <SECRET> [--sign YOU.sec] [--style text|ascii|html]
                                         [--suite cascade|hc640]   stdin -> stdout
   hc640 decrypt <SECRET> [--from THEM.pub]                      stdin -> stdout
@@ -147,10 +158,84 @@ fn store() -> std::path::PathBuf {
 
 /// " [verified in person]" or a warning, for a fingerprint.
 fn trust_note(fp: &[u8; 32]) -> &'static str {
-    if trust::default_store().is_some_and(|s| trust::is_trusted(&s, fp)) {
+    if trust::default_store().is_some_and(|s| trust::is_compromised(&s, fp)) {
+        " [COMPROMISED: a duress signal was received for this key]"
+    } else if trust::default_store().is_some_and(|s| trust::is_trusted(&s, fp)) {
         " [verified in person]"
     } else {
         " [NOT verified in person: run `hc640 verify THEM.pub` on a call with them]"
+    }
+}
+
+/// Opens a passphrase-protected .sec and returns it with the passphrase (pairing needs both).
+fn unlock_protected(path: &str, pass_file: &Option<String>) -> (pq::SecretKey, String) {
+    let text = read_file(path);
+    if !pq::is_protected(&text) {
+        die(&format!("pairing needs a passphrase-protected key; run `hc640 protect {path}` first"));
+    }
+    let p = key_passphrase(pass_file, path, false);
+    let sk = pq::SecretKey::from_protected_text(&text, p.as_bytes()).unwrap_or_else(|e| die(&format!("{path}: {e}")));
+    (sk, p)
+}
+
+fn duress_passphrase(file: &Option<String>, key_pass: &str) -> String {
+    let d = match file {
+        Some(f) => first_line(f),
+        None => {
+            eprintln!("Set a DURESS passphrase. Type it instead of your key passphrase at `hc640 respond` if you are");
+            eprintln!("ever forced to answer: you'll get an answer that looks normal but tells the other side you're coerced.");
+            let a = prompt("Duress passphrase: ");
+            if a != prompt("Confirm duress passphrase: ") {
+                die("duress passphrases do not match");
+            }
+            a
+        }
+    };
+    if d.is_empty() {
+        die("empty duress passphrase");
+    }
+    if d == key_pass {
+        die("the duress passphrase must be different from your key passphrase");
+    }
+    d
+}
+
+fn pairs_dir() -> std::path::PathBuf {
+    let d = store().parent().map(|p| p.join("pairs")).unwrap_or_else(|| die("no place to keep pairings"));
+    std::fs::create_dir_all(&d).unwrap_or_else(|e| die(&format!("{}: {e}", d.display())));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700));
+    }
+    d
+}
+
+fn pair_path(name: &str) -> String {
+    if !pairing::valid_name(name) {
+        die("pairing names use letters, digits, '-' and '_' (max 64)");
+    }
+    pairs_dir().join(format!("{name}.pair")).to_string_lossy().into_owned()
+}
+
+fn parse_words(ws: &[String]) -> Vec<hc640::glyph::Symbol> {
+    let all = ws.join(" ");
+    let parts: Vec<&str> = all.split(|c: char| c.is_whitespace() || c == ',' || c == '·').filter(|s| !s.is_empty()).collect();
+    if parts.len() != pairing::WORDS {
+        die(&format!("expected {} words, got {}", pairing::WORDS, parts.len()));
+    }
+    parts
+        .iter()
+        .map(|w| hc640::glyph::Symbol(hc640::words::glyph_of(w).unwrap_or_else(|| die(&format!("'{w}' is not an HC640 word")))))
+        .collect()
+}
+
+fn expiry_note(exp: u64) -> String {
+    let now = pairing::now();
+    if exp <= now {
+        format!("EXPIRED {} day(s) ago", (now - exp) / 86400)
+    } else {
+        format!("valid for {} more day(s)", (exp - now).div_ceil(86400))
     }
 }
 
@@ -191,7 +276,11 @@ fn main() {
     let mut long = false;
     let mut answer: Option<String> = None;
     let mut src = None;
-    let mut name: Option<String> = None;
+    let mut pos: Vec<String> = Vec::new();
+    let mut id_path: Option<String> = None;
+    let mut valid_days: u64 = 30;
+    let mut duress_file: Option<String> = None;
+    let pairing_cmd = matches!(cmd, "pair" | "challenge" | "respond");
     let mut signer: Option<pq::SecretKey> = None;
     let mut from: Option<pq::PublicKey> = None;
     let mut style = Style::Text;
@@ -204,7 +293,19 @@ fn main() {
             "--key-file" => Some(Src::Key(parse_key(&read_file(&val())))),
             "--password" => Some(Src::PromptPassword),
             "--to" => Some(Src::Recipient(pq::PublicKey::from_text(&read_file(&val())).unwrap_or_else(|e| die(&e)))),
+            "--identity" if pairing_cmd => {
+                id_path = Some(val());
+                None
+            }
             "--identity" => Some(Src::Identity(load_secret(&val(), &pass_file))),
+            "--valid-days" => {
+                valid_days = val().parse().ok().filter(|d| (1..=3650).contains(d)).unwrap_or_else(|| die("--valid-days must be 1..3650"));
+                None
+            }
+            "--duress-passphrase-file" => {
+                duress_file = Some(val());
+                None
+            }
             "--key-passphrase-file" => {
                 val();
                 None
@@ -250,8 +351,8 @@ fn main() {
                 answer = Some(val());
                 None
             }
-            _ if matches!(cmd, "pq-keygen" | "fingerprint" | "protect" | "phrase" | "verify") && name.is_none() => {
-                name = Some(a.clone());
+            _ if !a.starts_with("--") && (pairing_cmd || (matches!(cmd, "pq-keygen" | "fingerprint" | "protect" | "phrase" | "verify") && pos.is_empty())) => {
+                pos.push(a.clone());
                 None
             }
             _ => die(&format!("unknown argument {a}")),
@@ -264,6 +365,7 @@ fn main() {
         }
     }
 
+    let name: Option<String> = pos.first().cloned();
     let mut out = std::io::stdout().lock();
     match cmd {
         "keygen" => {
@@ -307,6 +409,167 @@ fn main() {
             }
             replace_secret_file(&path, &protected);
             eprintln!("{path} is now passphrase-protected (Argon2id + XChaCha20-Poly1305 + XHC640-Poly1305)");
+        }
+        "pair" => {
+            let action = pos.first().map(String::as_str).unwrap_or("");
+            let pname = pos.get(1).cloned();
+            match action {
+                "create" => {
+                    let pname = pname.unwrap_or_else(|| die("usage: hc640 pair create NAME --to THEM.pub --identity YOU.sec"));
+                    let path = pair_path(&pname);
+                    let peer = match src {
+                        Some(Src::Recipient(pk)) => pk,
+                        _ => die("pair create needs --to THEM.pub"),
+                    };
+                    let (sk, kp) = unlock_protected(&id_path.unwrap_or_else(|| die("pair create needs --identity YOU.sec")), &pass_file);
+                    let peer_fp = peer.fingerprint().unwrap_or_else(|| die("old-format key"));
+                    if trust::default_store().is_some_and(|s| trust::is_compromised(&s, &peer_fp)) {
+                        die("that key is flagged COMPROMISED (a duress signal was received); refusing to pair");
+                    }
+                    if !trust::default_store().is_some_and(|s| trust::is_trusted(&s, &peer_fp)) {
+                        eprintln!("hc640: warning: pairing with a key{}", trust_note(&peer_fp));
+                    }
+                    let dp = duress_passphrase(&duress_file, &kp);
+                    let me = sk.public().fingerprint().unwrap();
+                    let inv = pairing::Invite::new(me, peer_fp, valid_days * 86400);
+                    let rec = pairing::Record { pair_id: inv.pair_id, secret: inv.secret, created: inv.created, expires: inv.expires, me, peer: peer_fp };
+                    let text = pairing::save(&pname, &rec, &sk.storage_key(b"HC640 pair store v1"), dp.as_bytes(), KdfParams::default()).unwrap_or_else(|e| die(&e));
+                    let salt: [u8; SALT] = random();
+                    let syms = format::seal_with(Suite::Cascade, Secret::Recipient(&peer), &random(), &salt, KdfParams::default(), &inv.to_bytes(), Some(&sk))
+                        .unwrap_or_else(|e| die(&e));
+                    if std::path::Path::new(&path).exists() {
+                        eprintln!("hc640: replacing the previous pairing '{pname}'; the old card no longer works");
+                    }
+                    replace_secret_file(&path, &text);
+                    out.write_all(format::render(&syms, style).as_bytes()).unwrap();
+                    eprintln!("paired as '{pname}' ({}). Send the invitation above to them.", expiry_note(inv.expires));
+                }
+                "accept" => {
+                    let pname = pname.unwrap_or_else(|| die("usage: hc640 pair accept NAME --from THEM.pub --identity YOU.sec < invite"));
+                    let path = pair_path(&pname);
+                    let from = from.unwrap_or_else(|| die("pair accept needs --from THEM.pub (the invitation must be signed by them)"));
+                    let (sk, kp) = unlock_protected(&id_path.unwrap_or_else(|| die("pair accept needs --identity YOU.sec")), &pass_file);
+                    let mut input = String::new();
+                    std::io::stdin().read_to_string(&mut input).unwrap_or_else(|e| die(&e.to_string()));
+                    let syms = format::parse(&input).unwrap_or_else(|e| die(&e));
+                    let o = format::open_verified(Secret::Identity(&sk), &syms, Some(&from)).unwrap_or_else(|e| die(&e));
+                    let inv = pairing::Invite::from_bytes(&o.plaintext).unwrap_or_else(|e| die(&e));
+                    let me = sk.public().fingerprint().unwrap();
+                    let from_fp = from.fingerprint().unwrap();
+                    if inv.responder != me || inv.initiator != from_fp {
+                        die("this invitation is not between these two keys");
+                    }
+                    let now = pairing::now();
+                    if inv.expires <= now || inv.created > now + 600 {
+                        die("this invitation has expired (or its clock is wrong)");
+                    }
+                    if !trust::default_store().is_some_and(|s| trust::is_trusted(&s, &from_fp)) {
+                        eprintln!("hc640: warning: pairing with a key{}", trust_note(&from_fp));
+                    }
+                    let dp = duress_passphrase(&duress_file, &kp);
+                    let rec = pairing::Record { pair_id: inv.pair_id, secret: inv.secret, created: inv.created, expires: inv.expires, me, peer: from_fp };
+                    let text = pairing::save(&pname, &rec, &sk.storage_key(b"HC640 pair store v1"), dp.as_bytes(), KdfParams::default()).unwrap_or_else(|e| die(&e));
+                    replace_secret_file(&path, &text);
+                    eprintln!("paired as '{pname}' ({}).", expiry_note(inv.expires));
+                }
+                "list" => {
+                    let mut names: Vec<String> = std::fs::read_dir(pairs_dir())
+                        .map(|d| d.filter_map(|e| e.ok()?.file_name().into_string().ok()?.strip_suffix(".pair").map(String::from)).collect())
+                        .unwrap_or_default();
+                    names.sort();
+                    if names.is_empty() {
+                        writeln!(out, "no pairings").unwrap();
+                    }
+                    for n in names {
+                        writeln!(out, "{n}").unwrap();
+                    }
+                }
+                "revoke" => {
+                    let pname = pname.unwrap_or_else(|| die("usage: hc640 pair revoke NAME"));
+                    let path = pair_path(&pname);
+                    std::fs::remove_file(&path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
+                    eprintln!("pairing '{pname}' revoked on this side. Ask them to revoke theirs too.");
+                }
+                _ => die("usage: hc640 pair create|accept|list|revoke ..."),
+            }
+        }
+        "challenge" => {
+            let pname = name.unwrap_or_else(|| die("usage: hc640 challenge NAME --identity YOU.sec"));
+            let path = pair_path(&pname);
+            let idp = id_path.unwrap_or_else(|| die("challenge needs --identity YOU.sec"));
+            let sk = load_secret(&idp, &pass_file);
+            let text = read_file(&path);
+            let rec = pairing::open_normal(&pname, &text, &sk.storage_key(b"HC640 pair store v1")).unwrap_or_else(|e| die(&e));
+            if Some(rec.me) != sk.public().fingerprint() {
+                die("this pairing belongs to a different key (the card was coded for another guest)");
+            }
+            if rec.expires <= pairing::now() {
+                die(&format!("pairing '{pname}' {}: pair again", expiry_note(rec.expires)));
+            }
+            let c = pairing::new_challenge();
+            eprintln!("Pairing '{pname}' ({}).", expiry_note(rec.expires));
+            eprintln!("1. Say to them:   \"{}\"", words_of(&c));
+            eprintln!("2. They run: hc640 respond <name> {} --identity THEIR.sec", c.iter().map(|s| hc640::words::word(s.0)).collect::<Vec<_>>().join(" "));
+            let heard = match answer {
+                Some(a) => a,
+                None => {
+                    eprint!("3. Type the 4 words they answer: ");
+                    let mut line = String::new();
+                    std::io::stdin().read_line(&mut line).unwrap_or_else(|e| die(&e.to_string()));
+                    line
+                }
+            };
+            let heard = parse_words(&[heard]);
+            match pairing::check(&rec, &c, &heard) {
+                pairing::Verdict::Match => eprintln!("MATCH. The person answering holds the '{pname}' pairing."),
+                pairing::Verdict::Duress => {
+                    let st = store();
+                    let _ = trust::mark_compromised(&st, &rec.peer, &format!("duress signal via pairing '{pname}'"));
+                    eprintln!("!!! DURESS SIGNAL. They are telling you they are being COERCED. Act normal on the call.");
+                    eprintln!("!!! Their key is now flagged COMPROMISED in {}; HC640 will refuse to encrypt to it.", st.display());
+                    exit(3)
+                }
+                pairing::Verdict::NoMatch => {
+                    eprintln!("NO MATCH. Do not trust this person: they don't hold the '{pname}' pairing.");
+                    exit(1)
+                }
+            }
+        }
+        "respond" => {
+            let pname = name.unwrap_or_else(|| die("usage: hc640 respond NAME WORD WORD WORD WORD --identity YOU.sec"));
+            let path = pair_path(&pname);
+            let challenge = parse_words(&pos[1..]);
+            let idp = id_path.unwrap_or_else(|| die("respond needs --identity YOU.sec"));
+            let sec_text = read_file(&idp);
+            if !pq::is_protected(&sec_text) {
+                die(&format!("pairing needs a passphrase-protected key; run `hc640 protect {idp}` first"));
+            }
+            let rec_text = read_file(&path);
+            let p = key_passphrase(&pass_file, &idp, false);
+            // Always run BOTH passphrase checks so normal and duress take the same time.
+            let normal = pq::SecretKey::from_protected_text(&sec_text, p.as_bytes());
+            let duress = pairing::open_duress(&pname, &rec_text, p.as_bytes());
+            let expired = || die(&format!("pairing '{pname}' has expired: pair again"));
+            let ans = match (normal, duress) {
+                (Ok(sk), _) => {
+                    let rec = pairing::open_normal(&pname, &rec_text, &sk.storage_key(b"HC640 pair store v1")).unwrap_or_else(|e| die(&e));
+                    if Some(rec.me) != sk.public().fingerprint() {
+                        die("this pairing belongs to a different key (the card was coded for another guest)");
+                    }
+                    if rec.expires <= pairing::now() {
+                        expired();
+                    }
+                    pairing::normal_answer(&rec.secret, &rec.pair_id, &rec.me, &challenge)
+                }
+                (Err(_), Ok(d)) => {
+                    if d.expires <= pairing::now() {
+                        expired();
+                    }
+                    pairing::duress_answer(&d.key, &d.pair_id, &challenge)
+                }
+                (Err(_), Err(_)) => die(&format!("{idp}: wrong passphrase or corrupted key file")),
+            };
+            writeln!(out, "Answer: \"{}\"", words_of(&ans)).unwrap();
         }
         "phrase" => {
             let path = name.unwrap_or_else(|| die("usage: hc640 phrase YOU.pub"));
@@ -400,6 +663,9 @@ fn main() {
             }
             if let Src::Recipient(pk) = &src {
                 if let Some(fp) = pk.fingerprint() {
+                    if trust::default_store().is_some_and(|s| trust::is_compromised(&s, &fp)) {
+                        die("recipient key is flagged COMPROMISED (a duress signal was received); refusing to encrypt to it");
+                    }
                     if !trust::default_store().is_some_and(|s| trust::is_trusted(&s, &fp)) {
                         eprintln!("hc640: warning: recipient key{}", trust_note(&fp));
                     }

@@ -78,6 +78,42 @@ Each phrase comes from **one** key's fingerprint, so a forger must match that ex
 pairs). A single phrase built from both people's keys would be weaker: an attacker in the middle could search
 for two of their own keys whose phrases collide, which takes only ~2^28 tries.
 
+**Pairing: hotel key cards, with a fresh challenge every time and a duress answer.**
+
+Challenge and countersign prove your *copy of a key* is right. Pairing proves *who is on the call right now*.
+Like a hotel card, a pairing is coded for one guest and one room: a random secret shared by exactly two keys,
+bound to both fingerprints, with an expiry ("checkout"). Re-pairing, revoking, or changing either key voids it.
+
+```
+Bob:   hc640 pair create alice --to alice.pub --identity bob.sec --valid-days 30 > invite.txt
+Alice: hc640 pair accept bob --from bob.pub --identity alice.sec < invite.txt
+       (each of them also sets a DURESS passphrase, different from their key passphrase)
+
+Every call:
+Bob:   hc640 challenge alice --identity bob.sec
+         1. Say to them:   "slim · defy · visa · aisle"           ← random, new every time
+Alice: hc640 respond bob slim defy visa aisle --identity alice.sec
+         Answer: "able · mango · april · deer"
+Bob:     3. Type the 4 words they answer: able mango april deer
+         MATCH. The person answering holds the 'alice' pairing.
+```
+
+**Duress:** if Alice is forced to answer, she types her *duress passphrase* instead of her key passphrase.
+She gets an answer that looks exactly like a normal one, and both paths take the same time (measured:
+309 vs 313 ms, inside ±50 ms noise). Only Bob's screen shows `!!! DURESS SIGNAL ... Act normal`, and HC640
+flags Alice's key COMPROMISED, refusing to encrypt to it from then on.
+
+Properties (each tested): fresh challenge every time, so a recorded answer fails next time. Answers depend
+on who answers, so a reflected challenge fails. A card from another pairing, or a different key, fails. 4 words ≈ 37 bits, so a guesser
+on a live call has about a 1 in 137 billion chance. The pairing secret is sent once, inside an HC640 message
+encrypted to the recipient (ML-KEM-1024 + X25519) and signed (ML-DSA-65 + Ed25519). Each side's record is
+sealed under its own key, so a copied pairing file is useless without that key's passphrase.
+
+Limits: it proves the speaker has Alice's key file **and** passphrase, so a stolen laptop plus a stolen
+passphrase can answer. Duress works only if a coercer accepts the duress passphrase. Anyone who knows HC640
+knows duress exists and may demand "the real one", a limit shared by every duress system. Expiry uses the
+local clock.
+
 **Glyph fingerprints.** Every key has a fingerprint of 8 glyphs, each paired with a word to say aloud:
 
 ```
