@@ -8,7 +8,7 @@
 | Layer | Choice |
 |---|---|
 | Block cipher | 16-round substitution-permutation network, 128-bit block, 256-bit key |
-| S-box | GF(2^8) inverse + affine map, constant `0xC5` |
+| S-box | GF(2^8) inverse + affine map, constant `0xC5`; computed bitsliced (no tables), 8 blocks at a time |
 | Permutation | byte `i` ← byte `5i mod 16` (each word gets one byte from every word) |
 | Mix | invertible rotate-XOR across four 32-bit words |
 | Key schedule | chained, S-box-nonlinear update of 8 key words per round |
@@ -41,5 +41,8 @@ echo "hello" | $B encrypt --key $K --style html > msg.html
 - Tamper detection uses HMAC-SHA256, not a homemade MAC, so integrity holds even if the HC640 cipher is weak. Secrecy still rests on HC640.
 
 - Password strength is on you: Argon2id slows guessing, it can't save a weak password.
-- Not constant-time (table S-box lookups).
+- Constant-time by construction (no tables, no secret-dependent branches or indices), checked with a
+  dudect-style timing test (`cargo run --release --example bench`). The Rust compiler gives no formal
+  guarantee, and that test is not proof; re-check on each platform you care about.
+- Speed: ~15 MB/s CTR (was ~80 MB/s with lookup tables). That's the usual cost of software constant-time.
 - Formal testing (avalanche, NIST STS, differential/linear on reduced rounds) is still to do.
