@@ -151,6 +151,24 @@ opt-out, and HC640 warns every time an unprotected key is used.
 `--password-file PATH` reads the password from a file, for scripts. There is no
 `--password VALUE` flag on purpose: command-line arguments leak into shell history and `ps`.
 
+## Multiple recipients
+
+```sh
+echo "Meeting moved to Thursday" | hc640 encrypt --to bob.pub --to carol.pub --to dave.pub --sign alice.sec
+```
+
+Up to 64 recipients. A random file key encrypts the message once; each recipient gets their own
+post-quantum stanza (ML-KEM-1024 + X25519) wrapping that key with the cascade. Stanzas don't name their
+recipient: each reader tries them all, and anyone not on the list gets "you are not one of the
+recipients". Each stanza is bound to the message's random file ID, the recipient count and its position,
+so it can't be moved into another message (tested). Works for text messages and `--style binary` streams.
+Cost: ~1,456 glyphs (1,664 bytes) per recipient.
+
+**Use `--sign` with more than one recipient.** Every recipient holds the same file key, so without a
+signature any one of them can rewrite the message and the others will accept it. A test demonstrates this
+forgery, and shows that requiring the sender's signature (`--from alice.pub`) stops it. HC640 warns when
+you encrypt to several people without `--sign`. Age and DataLock have the same property.
+
 ## Large files (streaming)
 
 ```sh
@@ -261,6 +279,5 @@ X25519 key used to load, and only failed at encryption time. Sources and SHA-256
 ## Known gaps (from comparing with DataLock)
 
 - Text-form messages (glyph/ASCII) are still held in memory; use `--style binary` for large files.
-- One recipient per message.
 - No hardware key storage (DataLock has PKCS#11; TPM is a design target there too).
 - Memory wiping is best effort: copies the compiler or OS makes (swap, registers) aren't covered.

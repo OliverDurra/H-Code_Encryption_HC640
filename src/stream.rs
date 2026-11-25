@@ -165,8 +165,15 @@ pub fn decrypt<R: Read, W: Write>(secret: Secret, from: Option<&pq::PublicKey>, 
         return Err(format!("unsupported HC640 stream version {}", header[MAGIC.len()]));
     }
     let kdf_byte = header[MAGIC.len() + 1];
-    let plen = format::kdf_params_len(kdf_byte).ok_or_else(|| format!("unknown key type {kdf_byte}"))?;
-    header.extend(read_exact(&mut input, plen + 16 + 3)?);
+    let count = if format::kdf_is_multi(kdf_byte) {
+        let c = read_exact(&mut input, 1)?;
+        header.extend_from_slice(&c);
+        Some(c[0])
+    } else {
+        None
+    };
+    let plen = format::kdf_params_len(kdf_byte, count).ok_or_else(|| format!("unknown key type {kdf_byte}"))?;
+    header.extend(read_exact(&mut input, plen - count.is_some() as usize + 16 + 3)?);
     let kb = MAGIC.len() + 1;
     let master = format::kdf_open(&header[kb..kb + 1 + plen], secret)?;
     let rest = &header[kb + 1 + plen..];
@@ -337,6 +344,20 @@ mod tests {
         // Unsigned stream when a sender is required.
         let u = enc(&data, Suite::Cascade, None);
         assert!(dec(&u, Some(&alice.public())).unwrap_err().contains("NOT signed"));
+    }
+
+    #[test]
+    fn multi_recipient_stream() {
+        let people: Vec<pq::SecretKey> = (0..2).map(|_| pq::SecretKey::generate()).collect();
+        let pubs: Vec<pq::PublicKey> = people.iter().map(|k| k.public()).collect();
+        let mut s = Vec::new();
+        encrypt(Secret::Recipients(&pubs), &S, KdfParams::default(), Suite::Cascade, SMALL, None, &[4u8; 2500][..], &mut s).unwrap();
+        for p in &people {
+            let mut out = Vec::new();
+            decrypt(Secret::Identity(p), None, &s[..], &mut out).unwrap();
+            assert_eq!(out, vec![4u8; 2500]);
+        }
+        assert!(decrypt(Secret::Identity(&pq::SecretKey::generate()), None, &s[..], &mut Vec::new()).is_err());
     }
 
     #[test]

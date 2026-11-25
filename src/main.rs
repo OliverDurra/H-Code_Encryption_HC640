@@ -57,7 +57,8 @@ SECRET (pick one):
   --password-file PATH    read the password from a file (first line)
   --key HEX               raw 256-bit key (64 hex chars)
   --key-file PATH         raw key from a file
-  --to PATH               (encrypt) post-quantum: encrypt to someone's .pub file
+  --to PATH               (encrypt) post-quantum: encrypt to someone's .pub file;
+                          repeat for several recipients (up to 64; use --sign with more than one)
   --identity PATH         (decrypt) post-quantum: decrypt with your .sec file
 ";
 
@@ -91,6 +92,7 @@ fn random<const N: usize>() -> [u8; N] {
 enum Src {
     Key([u8; 32]),
     Recipient(pq::PublicKey),
+    Recipients(Vec<pq::PublicKey>),
     Identity(pq::SecretKey),
     Password(String),
     PromptPassword,
@@ -266,6 +268,7 @@ fn secret(src: &Src) -> Secret<'_> {
         Src::Key(k) => Secret::Key(k),
         Src::Password(p) => Secret::Password(p.as_bytes()),
         Src::Recipient(pk) => Secret::Recipient(pk),
+        Src::Recipients(pks) => Secret::Recipients(pks),
         Src::Identity(sk) => Secret::Identity(sk),
         Src::PromptPassword => unreachable!("resolved before use"),
     }
@@ -285,6 +288,7 @@ fn main() {
     let mut answer: Option<String> = None;
     let mut src = None;
     let mut pos: Vec<String> = Vec::new();
+    let mut recipients: Vec<(String, pq::PublicKey)> = Vec::new();
     let mut id_path: Option<String> = None;
     let mut valid_days: u64 = 30;
     let mut duress_file: Option<String> = None;
@@ -302,7 +306,11 @@ fn main() {
             "--key" => Some(Src::Key(parse_key(&val()))),
             "--key-file" => Some(Src::Key(parse_key(&read_file(&val())))),
             "--password" => Some(Src::PromptPassword),
-            "--to" => Some(Src::Recipient(pq::PublicKey::from_text(&read_file(&val())).unwrap_or_else(|e| die(&e)))),
+            "--to" => {
+                let p = val();
+                recipients.push((p.clone(), pq::PublicKey::from_text(&read_file(&p)).unwrap_or_else(|e| die(&format!("{p}: {e}")))));
+                None
+            }
             "--identity" if pairing_cmd => {
                 id_path = Some(val());
                 None
@@ -383,6 +391,28 @@ fn main() {
         }
     }
 
+    if !recipients.is_empty() {
+        if src.is_some() {
+            die("give only one secret (--key, --key-file, --password, --password-file, --to, --identity)");
+        }
+        // Drop duplicates (same fingerprint), keeping the first.
+        let mut seen = std::collections::HashSet::new();
+        recipients.retain(|(p, k)| {
+            let new = seen.insert(k.fingerprint());
+            if !new {
+                eprintln!("hc640: note: {p} is a duplicate recipient; ignoring it");
+            }
+            new
+        });
+        if recipients.len() > format::MAX_RECIPIENTS {
+            die(&format!("at most {} recipients", format::MAX_RECIPIENTS));
+        }
+        src = Some(if recipients.len() == 1 {
+            Src::Recipient(recipients.pop().unwrap().1)
+        } else {
+            Src::Recipients(recipients.into_iter().map(|(_, k)| k).collect())
+        });
+    }
     let name: Option<String> = pos.first().cloned();
     let mut out = std::io::stdout().lock();
     match cmd {
@@ -677,15 +707,24 @@ fn main() {
             if from.is_some() {
                 die("--from is for decrypting; to sign, use --sign YOU.sec");
             }
-            if let Src::Recipient(pk) = &src {
+            let to: Vec<&pq::PublicKey> = match &src {
+                Src::Recipient(pk) => vec![pk],
+                Src::Recipients(pks) => pks.iter().collect(),
+                _ => vec![],
+            };
+            for pk in &to {
                 if let Some(fp) = pk.fingerprint() {
+                    let who = pq::fingerprint_glyphs(&fp);
                     if trust::default_store().is_some_and(|s| trust::is_compromised(&s, &fp)) {
-                        die("recipient key is flagged COMPROMISED (a duress signal was received); refusing to encrypt to it");
+                        die(&format!("recipient {who} is flagged COMPROMISED (a duress signal was received); refusing to encrypt to it"));
                     }
                     if !trust::default_store().is_some_and(|s| trust::is_trusted(&s, &fp)) {
-                        eprintln!("hc640: warning: recipient key{}", trust_note(&fp));
+                        eprintln!("hc640: warning: recipient {who}{}", trust_note(&fp));
                     }
                 }
+            }
+            if to.len() > 1 && signer.is_none() {
+                eprintln!("hc640: warning: {} recipients and no --sign: any one of them could alter this message for the others", to.len());
             }
             if signer.as_ref().is_some_and(|k| !k.can_sign()) {
                 die("that secret key file is an old format without signing keys; run pq-keygen again");
@@ -711,7 +750,7 @@ fn main() {
                 Some(Src::Password(_) | Src::PromptPassword) => KeyKind::Password,
                 Some(Src::Key(_)) => KeyKind::Key,
                 Some(Src::Identity(_)) => KeyKind::PublicKey,
-                Some(Src::Recipient(_)) => die("decrypt with --identity YOUR.sec; --to is for encrypting"),
+                Some(Src::Recipient(_) | Src::Recipients(_)) => die("decrypt with --identity YOUR.sec; --to is for encrypting"),
                 None => die("missing secret (--password, --key, --identity, ...)"),
             };
             let mismatch = |k: KeyKind| match k {

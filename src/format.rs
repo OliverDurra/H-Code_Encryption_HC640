@@ -17,6 +17,9 @@
 //!   kdf = 0  raw 256-bit key, no params
 //!   kdf = 1  Argon2id password key: m_cost KiB (u32 BE) || t_cost (u32 BE) || lanes (1) || salt (16)
 //!   kdf = 2  post-quantum public key (hybrid ML-KEM-1024 + X25519): eph_x25519 (32) || mlkem_ct (1568)
+//!   kdf = 3  multiple recipients: count (1..=64) || file_id (16) || count x stanza, where
+//!            stanza = eph_x25519 (32) || mlkem_ct (1568) || wrapped file key (64, cascade-sealed)
+//!            wrap_key_i = HMAC-SHA256(hybrid secret_i, "HC640 multi wrap v1" || file_id || count || i)
 //!
 //! Encryption: the chosen suite (see `suite.rs`), with the header (everything before the
 //! ciphertext, including KDF params, nonce and suite byte) as associated data. Every tag is
@@ -34,6 +37,8 @@ use crate::suite::{self, Suite};
 use crate::cipher::KEY;
 use crate::glyph::{self, Symbol};
 use crate::pq;
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use argon2::{Algorithm, Argon2, Params, Version};
 
 
@@ -45,6 +50,9 @@ pub const SALT: usize = 16;
 const KDF_RAW: u8 = 0;
 const KDF_ARGON2ID: u8 = 1;
 const KDF_HYBRID_PQ: u8 = 2;
+const KDF_MULTI: u8 = 3;
+pub const MAX_RECIPIENTS: usize = 64;
+const STANZA_LEN: usize = pq::HEADER_LEN + 32 + 2 * TAG;
 const ARGON_PARAMS_LEN: usize = 4 + 4 + 1 + SALT;
 
 /// Upper bounds accepted when *decrypting*, so a hostile message can't make us
@@ -81,6 +89,8 @@ pub enum Secret<'a> {
     Password(&'a [u8]),
     /// Encrypt to someone's post-quantum public key.
     Recipient(&'a pq::PublicKey),
+    /// Encrypt to several people at once (2..=64); each gets their own post-quantum stanza.
+    Recipients(&'a [pq::PublicKey]),
     /// Decrypt with your post-quantum secret key.
     Identity(&'a pq::SecretKey),
 }
@@ -158,19 +168,59 @@ pub(crate) fn kdf_block(secret: Secret, salt: &[u8; SALT], kdf: KdfParams) -> Re
             b.extend_from_slice(&header);
             master
         }
+        Secret::Recipients(pks) => {
+            if pks.is_empty() || pks.len() > MAX_RECIPIENTS {
+                return Err(format!("between 1 and {MAX_RECIPIENTS} recipients"));
+            }
+            let count = pks.len() as u8;
+            let mut file_id = [0u8; 16];
+            getrandom::getrandom(&mut file_id).map_err(|e| e.to_string())?;
+            let mut file_key = [0u8; KEY];
+            getrandom::getrandom(&mut file_key).map_err(|e| e.to_string())?;
+            b.push(KDF_MULTI);
+            b.push(count);
+            b.extend_from_slice(&file_id);
+            for (i, pk) in pks.iter().enumerate() {
+                let (hdr, secret_i) = pq::encapsulate(pk)?;
+                let wrap = multi_wrap_key(&secret_i, &file_id, count, i as u8);
+                let sealed = suite::seal(Suite::Cascade, &wrap, &[0u8; NONCE], &stanza_aad(&file_id, count, i as u8), file_key.to_vec())?;
+                b.extend_from_slice(&hdr);
+                b.extend_from_slice(&sealed);
+            }
+            file_key
+        }
         Secret::Identity(_) => return Err("encrypt to a public key, not with a secret key".into()),
     };
     Ok((b, master))
 }
 
-/// Length of the params that follow a kdf byte, or None if unknown.
-pub(crate) fn kdf_params_len(kdf_byte: u8) -> Option<usize> {
+fn multi_wrap_key(secret: &[u8; KEY], file_id: &[u8; 16], count: u8, i: u8) -> [u8; KEY] {
+    let mut m = Hmac::<Sha256>::new_from_slice(secret).expect("any key length");
+    m.update(b"HC640 multi wrap v1");
+    m.update(file_id);
+    m.update(&[count, i]);
+    m.finalize().into_bytes().into()
+}
+
+fn stanza_aad(file_id: &[u8; 16], count: u8, i: u8) -> Vec<u8> {
+    [b"HC640 stanza v1".as_slice(), file_id, &[count, i]].concat()
+}
+
+/// Length of the params that follow a kdf byte, or None if unknown. For multi-recipient
+/// messages the length depends on the next byte (the recipient count), passed as `next`.
+pub(crate) fn kdf_params_len(kdf_byte: u8, next: Option<u8>) -> Option<usize> {
     match kdf_byte {
         KDF_RAW => Some(0),
         KDF_ARGON2ID => Some(ARGON_PARAMS_LEN),
         KDF_HYBRID_PQ => Some(pq::HEADER_LEN),
+        KDF_MULTI => next.filter(|&c| c >= 1 && c as usize <= MAX_RECIPIENTS).map(|c| 1 + 16 + c as usize * STANZA_LEN),
         _ => None,
     }
+}
+
+/// True if the kdf byte needs its next byte to know its length.
+pub(crate) fn kdf_is_multi(kdf_byte: u8) -> bool {
+    kdf_byte == KDF_MULTI
 }
 
 /// Recover the master key from a kdf block (kdf byte followed by its params).
@@ -193,9 +243,24 @@ pub(crate) fn kdf_open(block: &[u8], secret: Secret) -> Result<[u8; KEY], String
             password_to_key(pw, &salt, kdf)
         }
         (KDF_HYBRID_PQ, Secret::Identity(sk)) => pq::decapsulate(sk, params.get(..pq::HEADER_LEN).ok_or("message too short")?),
+        (KDF_MULTI, Secret::Identity(sk)) => {
+            let count = *params.first().ok_or("message too short")?;
+            let need = kdf_params_len(KDF_MULTI, Some(count)).ok_or("bad recipient count")?;
+            let p = params.get(..need).ok_or("message too short")?;
+            let file_id: [u8; 16] = p[1..17].try_into().unwrap();
+            // Anonymous stanzas: try each one. (Which stanza matched can leak through timing.)
+            for (i, st) in p[17..].chunks_exact(STANZA_LEN).enumerate() {
+                let Ok(secret_i) = pq::decapsulate(sk, &st[..pq::HEADER_LEN]) else { continue };
+                let wrap = multi_wrap_key(&secret_i, &file_id, count, i as u8);
+                if let Ok(k) = suite::open(Suite::Cascade, &wrap, &[0u8; NONCE], &stanza_aad(&file_id, count, i as u8), st[pq::HEADER_LEN..].to_vec()) {
+                    return k.try_into().map_err(|_| "corrupt stanza".to_string());
+                }
+            }
+            Err("you are not one of the recipients of this message (no stanza opens with this key)".into())
+        }
         (KDF_RAW, _) => Err("this message was encrypted with a key; use --key".into()),
         (KDF_ARGON2ID, _) => Err("this message was encrypted with a password; use --password".into()),
-        (KDF_HYBRID_PQ, _) => Err("this message was encrypted to a public key; use --identity".into()),
+        (KDF_HYBRID_PQ | KDF_MULTI, _) => Err("this message was encrypted to a public key; use --identity".into()),
         (k, _) => Err(format!("unknown key type {k}")),
     }
 }
@@ -236,7 +301,7 @@ pub fn kind_of_kdf_byte(b: u8) -> Option<KeyKind> {
     match b {
         KDF_RAW => Some(KeyKind::Key),
         KDF_ARGON2ID => Some(KeyKind::Password),
-        KDF_HYBRID_PQ => Some(KeyKind::PublicKey),
+        KDF_HYBRID_PQ | KDF_MULTI => Some(KeyKind::PublicKey),
         _ => None,
     }
 }
@@ -246,7 +311,7 @@ pub fn key_kind(syms: &[Symbol]) -> Result<KeyKind, String> {
     match msg.get(..2) {
         Some([VERSION, KDF_RAW]) => Ok(KeyKind::Key),
         Some([VERSION, KDF_ARGON2ID]) => Ok(KeyKind::Password),
-        Some([VERSION, KDF_HYBRID_PQ]) => Ok(KeyKind::PublicKey),
+        Some([VERSION, KDF_HYBRID_PQ | KDF_MULTI]) => Ok(KeyKind::PublicKey),
         Some([VERSION, k]) => Err(format!("unknown key type {k}")),
         Some([v, _]) => Err(format!("unsupported HC640 version {v} (expected {VERSION})")),
         _ => Err("message too short".into()),
@@ -272,7 +337,7 @@ pub fn open_verified(secret: Secret, syms: &[Symbol], from: Option<&pq::PublicKe
     if msg[0] != VERSION {
         return Err(format!("unsupported HC640 version {} (expected {VERSION})", msg[0]));
     }
-    let header = 2 + kdf_params_len(msg[1]).ok_or_else(|| format!("unknown key type {}", msg[1]))?;
+    let header = 2 + kdf_params_len(msg[1], msg.get(2).copied()).ok_or_else(|| format!("unknown key type {}", msg[1]))?;
     let master = kdf_open(msg.get(1..header).ok_or("message too short")?, secret)?;
     if msg.len() < header + NONCE + 1 + TAG {
         return Err("message too short".into());
@@ -488,6 +553,62 @@ mod tests {
         let mut raw = glyph::symbols_to_bytes(&seal_key(&key, b"x")).unwrap();
         raw[2 + NONCE] = Suite::Hc640 as u8;
         assert!(open(Secret::Key(&key), &glyph::bytes_to_symbols(&raw)).is_err());
+    }
+
+    #[test]
+    fn multiple_recipients() {
+        let people: Vec<pq::SecretKey> = (0..3).map(|_| pq::SecretKey::generate()).collect();
+        let pubs: Vec<pq::PublicKey> = people.iter().map(|k| k.public()).collect();
+        let outsider = pq::SecretKey::generate();
+        let syms = seal(Secret::Recipients(&pubs), &N, &S, FAST, b"to all three").unwrap();
+        assert_eq!(key_kind(&syms).unwrap(), KeyKind::PublicKey);
+        for p in &people {
+            assert_eq!(open(Secret::Identity(p), &syms).unwrap(), b"to all three");
+        }
+        assert!(open(Secret::Identity(&outsider), &syms).unwrap_err().contains("not one of the recipients"));
+        assert!(seal(Secret::Recipients(&[]), &N, &S, FAST, b"x").is_err());
+        // Tampering with any stanza or the count is caught.
+        let mut raw = glyph::symbols_to_bytes(&syms).unwrap();
+        raw[2] = 2; // claim only 2 recipients
+        assert!(open(Secret::Identity(&people[0]), &glyph::bytes_to_symbols(&raw)).is_err());
+    }
+
+    #[test]
+    fn stanza_cannot_be_moved_to_another_message() {
+        let (a, b) = (pq::SecretKey::generate(), pq::SecretKey::generate());
+        let pubs = vec![a.public(), b.public()];
+        let m1 = glyph::symbols_to_bytes(&seal(Secret::Recipients(&pubs), &N, &S, FAST, b"one").unwrap()).unwrap();
+        let mut m2 = glyph::symbols_to_bytes(&seal(Secret::Recipients(&pubs), &N, &S, FAST, b"two").unwrap()).unwrap();
+        // Copy B's stanza from message 1 into message 2.
+        let st = 2 + 1 + 16 + STANZA_LEN;
+        m2[st..st + STANZA_LEN].copy_from_slice(&m1[st..st + STANZA_LEN]);
+        assert!(open(Secret::Identity(&b), &glyph::bytes_to_symbols(&m2)).is_err());
+    }
+
+    /// The honest limit of multi-recipient encryption without signatures: any recipient holds the
+    /// file key and can rewrite the message for the others. With --sign, that's caught.
+    #[test]
+    fn recipient_forgery_needs_signatures_to_stop() {
+        let (alice, bob, carol) = (pq::SecretKey::generate(), pq::SecretKey::generate(), pq::SecretKey::generate());
+        let pubs = vec![bob.public(), carol.public()];
+        let forge = |syms: &[Symbol]| {
+            // Bob recovers the file key from his stanza and re-encrypts new content, same header.
+            let raw = glyph::symbols_to_bytes(syms).unwrap();
+            let hl = 2 + kdf_params_len(raw[1], Some(raw[2])).unwrap();
+            let file_key = kdf_open(&raw[1..hl], Secret::Identity(&bob)).unwrap();
+            let header = raw[..hl + NONCE + 1].to_vec();
+            let mut fake = header.clone();
+            let sealed = suite::seal(Suite::Cascade, &file_key, &N, &header, [&[0u8][..], b"pay Bob"].concat()).unwrap();
+            fake.extend_from_slice(&sealed);
+            glyph::bytes_to_symbols(&fake)
+        };
+        // Unsigned: Carol accepts Bob's forgery. This is the documented limit.
+        let unsigned = seal(Secret::Recipients(&pubs), &N, &S, FAST, b"pay Carol").unwrap();
+        assert_eq!(open(Secret::Identity(&carol), &forge(&unsigned)).unwrap(), b"pay Bob");
+        // Signed by Alice: Carol requiring Alice's signature rejects it.
+        let signed = seal_signed(Secret::Recipients(&pubs), &N, &S, FAST, b"pay Carol", Some(&alice)).unwrap();
+        assert!(open_verified(Secret::Identity(&carol), &forge(&signed), Some(&alice.public())).is_err());
+        assert_eq!(open_verified(Secret::Identity(&carol), &signed, Some(&alice.public())).unwrap().plaintext, b"pay Carol");
     }
 
     #[test]

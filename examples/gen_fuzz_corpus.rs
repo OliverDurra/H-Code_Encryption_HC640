@@ -23,6 +23,7 @@ fn main() {
         ("hc640_suite", format::seal_with(suite::Suite::Hc640, Secret::Key(&key), &n, &s, fast, b"single", None).unwrap()),
         ("password", format::seal(Secret::Password(b"pw"), &n, &s, fast, b"pw msg").unwrap()),
         ("pq", format::seal(Secret::Recipient(&bob.public()), &n, &s, fast, b"pq").unwrap()),
+        ("multi3", format::seal(Secret::Recipients(&[alice.public(), bob.public(), pq::SecretKey::generate().public()]), &n, &s, fast, b"m").unwrap()),
         ("pq_signed", format::seal_signed(Secret::Recipient(&bob.public()), &n, &s, fast, b"signed", Some(&alice)).unwrap()),
     ];
     for (name, syms) in &msgs {
