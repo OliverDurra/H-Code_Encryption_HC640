@@ -88,8 +88,11 @@ For a recipient with X25519 key $X$ and ML-KEM-1024 key $\mathit{ek}$, the sende
 $e \leftarrow \$$, $E = eG$, $\mathit{ss}_x = eX$ (rejecting an all-zero output),
 $(\mathit{ct},\mathit{ss}_m) = \mathrm{Encaps}(\mathit{ek})$, and
 \[ \mathit{master} = \mathrm{HMAC\text{-}SHA256}(\texttt{"HC640 v3 hybrid"},\ \mathit{ss}_m \,\|\, \mathit{ss}_x \,\|\, E \,\|\, X). \]
-This follows the X-Wing combiner \cite{xwing}, which omits the ML-KEM ciphertext from the hash because
-ML-KEM is IND-CCA.
+This follows the X-Wing combiner \cite{xwing}, which omits the ML-KEM ciphertext from the hash. That
+omission does not follow from IND-CCA alone: it relies on ML-KEM's Fujisaki--Okamoto transform giving
+ciphertext second-preimage resistance (C2PRI), which holds in the random-oracle model \cite{c2pri}.
+X-Wing's proof covers ML-KEM-768 with SHA3-256; we rely on the same argument for ML-KEM-1024 with
+HMAC-SHA256 modelled as a random oracle, which that proof does not directly cover.
 
 \subsection{Cipher cascade}\label{sec:cascade}
 From $\mathit{master}$ we derive independent keys $k_x, k_4$ with HMAC-SHA256 and labels. The default
@@ -162,8 +165,9 @@ Rounds & \vfour{} max $|z|$ & ChaCha max $|z|$ \\\midrule
 \end{table}
 
 Both ciphers are distinguished at 3 rounds and not at 4. \vfour's 3-round bias is stronger, which suggests
-slightly slower diffusion per round, consistent with its wider words. The best published attacks on ChaCha
-reach 7 rounds \cite{aumasson-chacha}, about 4 more than this test. If the same gap holds for \vfour,
+slightly slower diffusion per round, consistent with its wider words. Published key-recovery attacks on ChaCha
+reach 7 rounds, first in \cite{aumasson-chacha} and most efficiently to date in \cite{florez-todo},
+about 4 more than this test. If the same gap holds for \vfour,
 real attacks would reach roughly 7--8 of its 20 rounds. We raised \vfour{} from 16 to 20 rounds on this basis.
 
 \paragraph{Performance.}
@@ -210,7 +214,7 @@ most $2^{-150}$ and linear correlation at most $2^{-75}$.
 \paragraph{Generic cryptanalysis.}
 Our generic suite (differential and linear distinguishers, integral zero-sums, related-key, diffusion and
 keystream statistics) distinguishes at most 3 of 16 rounds. The 3-round distinguisher is AES's integral
-property, which on AES extends to 6--7 rounds with key guessing \cite{square}. We consider this the most
+property, which on AES extends to 6--7 rounds with key guessing and partial sums \cite{square,ferguson-rijndael}. We consider this the most
 likely attack direction on \vthree.
 
 \paragraph{Speed.}
@@ -292,22 +296,25 @@ identifiers) is visible.
 AI coding assistant. State this as your venue and conscience require, and list any human reviewers here.}
 
 \begin{thebibliography}{99}\small
-\bibitem{fips203} NIST. \emph{FIPS 203: Module-Lattice-Based Key-Encapsulation Mechanism Standard}. 2024.
-\bibitem{fips204} NIST. \emph{FIPS 204: Module-Lattice-Based Digital Signature Standard}. 2024.
-\bibitem{xwing} M.~Barbosa, D.~Connolly, J.~Duarte, A.~Kaiser, P.~Schwabe, K.~Varner, B.~Westerbaan. \emph{X-Wing: The Hybrid KEM You've Been Looking For}. IACR CiC 1(1), 2024.
-\bibitem{chacha} D.~J.~Bernstein. \emph{ChaCha, a variant of Salsa20}. SASC 2008.
-\bibitem{rfc8439} Y.~Nir, A.~Langley. \emph{ChaCha20 and Poly1305 for IETF Protocols}. RFC 8439, 2018.
-\bibitem{blake2} J.-P.~Aumasson, S.~Neves, Z.~Wilcox-O'Hearn, C.~Winnerlein. \emph{BLAKE2: simpler, smaller, fast as MD5}. ACNS 2013.
-\bibitem{blake2x} J.-P.~Aumasson, S.~Neves, Z.~Wilcox-O'Hearn, C.~Winnerlein. \emph{BLAKE2X}. 2016.
-\bibitem{norx} J.-P.~Aumasson, P.~Jovanovic, S.~Neves. \emph{NORX: Parallel and Scalable AEAD}. ESORICS 2014.
-\bibitem{aumasson-chacha} J.-P.~Aumasson, S.~Fischer, S.~Khazaei, W.~Meier, C.~Rechberger. \emph{New Features of Latin Dances: Analysis of Salsa, ChaCha, and Rumba}. FSE 2008.
+\bibitem{fips203} NIST. \emph{FIPS 203: Module-Lattice-Based Key-Encapsulation Mechanism Standard}. August 2024. doi:10.6028/NIST.FIPS.203.
+\bibitem{fips204} NIST. \emph{FIPS 204: Module-Lattice-Based Digital Signature Standard}. August 2024. doi:10.6028/NIST.FIPS.204.
+\bibitem{xwing} M.~Barbosa, D.~Connolly, J.~Duarte, A.~Kaiser, P.~Schwabe, K.~Varner, B.~Westerbaan. \emph{X-Wing: The Hybrid KEM You've Been Looking For}. IACR Communications in Cryptology 1(1), 2024. doi:10.62056/a3qj89n4e.
+\bibitem{c2pri} D.~Connolly, K.~H\"ovelmanns, A.~H\"ulsing, S.~Kousidis, M.~Meijers. \emph{Starfighters --- on the General Applicability of X-Wing}. IACR ePrint 2025/1397.
+\bibitem{chacha} D.~J.~Bernstein. \emph{ChaCha, a variant of Salsa20}. Workshop Record of SASC 2008, pp.~1--6.
+\bibitem{rfc8439} Y.~Nir, A.~Langley. \emph{ChaCha20 and Poly1305 for IETF Protocols}. RFC 8439, June 2018. doi:10.17487/RFC8439.
+\bibitem{blake2} J.-P.~Aumasson, S.~Neves, Z.~Wilcox-O'Hearn, C.~Winnerlein. \emph{BLAKE2: simpler, smaller, fast as MD5}. ACNS 2013, LNCS 7954, pp.~119--135.
+\bibitem{blake2x} J.-P.~Aumasson, S.~Neves, Z.~Wilcox-O'Hearn, C.~Winnerlein. \emph{BLAKE2X}. 3 December 2016. \url{https://www.blake2.net/blake2x.pdf}.
+\bibitem{norx} J.-P.~Aumasson, P.~Jovanovic, S.~Neves. \emph{NORX: Parallel and Scalable AEAD}. ESORICS 2014, LNCS 8713, pp.~19--36.
+\bibitem{aumasson-chacha} J.-P.~Aumasson, S.~Fischer, S.~Khazaei, W.~Meier, C.~Rechberger. \emph{New Features of Latin Dances: Analysis of Salsa, ChaCha, and Rumba}. FSE 2008, LNCS 5086, pp.~470--488.
+\bibitem{florez-todo} A.~Fl\'orez-Guti\'errez, Y.~Todo. \emph{Improved Cryptanalysis of ChaCha: Beating PNBs with Bit Puncturing}. EUROCRYPT 2025. IACR ePrint 2025/437.
 \bibitem{rijndael} J.~Daemen, V.~Rijmen. \emph{The Design of Rijndael}. Springer, 2002.
-\bibitem{square} J.~Daemen, L.~Knudsen, V.~Rijmen. \emph{The Block Cipher Square}. FSE 1997.
-\bibitem{sun-sat} L.~Sun, W.~Wang, M.~Wang. \emph{Accelerating the Search of Differential and Linear Characteristics with the SAT Method}. ToSC 2021(1).
-\bibitem{cryptominisat} M.~Soos, K.~Nohl, C.~Castelluccia. \emph{Extending SAT Solvers to Cryptographic Problems}. SAT 2009.
-\bibitem{stream} V.~T.~Hoang, R.~Reyhanitabar, P.~Rogaway, D.~Viz\'ar. \emph{Online Authenticated-Encryption and its Nonce-Reuse Misuse-Resistance}. CRYPTO 2015.
-\bibitem{x3dh} M.~Marlinspike, T.~Perrin. \emph{The X3DH Key Agreement Protocol}. Signal, 2016.
-\bibitem{dudect} O.~Reparaz, J.~Balasch, I.~Verbauwhede. \emph{Dude, is my code constant time?} DATE 2017.
-\bibitem{wycheproof} Project Wycheproof. \url{https://github.com/C2SP/wycheproof}.
+\bibitem{square} J.~Daemen, L.~Knudsen, V.~Rijmen. \emph{The Block Cipher Square}. FSE 1997, LNCS 1267, pp.~149--165.
+\bibitem{ferguson-rijndael} N.~Ferguson, J.~Kelsey, S.~Lucks, B.~Schneier, M.~Stay, D.~Wagner, D.~Whiting. \emph{Improved Cryptanalysis of Rijndael}. FSE 2000, LNCS 1978, pp.~213--230.
+\bibitem{sun-sat} L.~Sun, W.~Wang, M.~Wang. \emph{Accelerating the Search of Differential and Linear Characteristics with the SAT Method}. IACR ToSC 2021(1), pp.~269--315.
+\bibitem{cryptominisat} M.~Soos, K.~Nohl, C.~Castelluccia. \emph{Extending SAT Solvers to Cryptographic Problems}. SAT 2009, LNCS 5584, pp.~244--257.
+\bibitem{stream} V.~T.~Hoang, R.~Reyhanitabar, P.~Rogaway, D.~Viz\'ar. \emph{Online Authenticated-Encryption and its Nonce-Reuse Misuse-Resistance}. CRYPTO 2015, LNCS 9215, pp.~493--517.
+\bibitem{x3dh} M.~Marlinspike, T.~Perrin (ed.). \emph{The X3DH Key Agreement Protocol}. Signal specification, revision 1, 4 November 2016.
+\bibitem{dudect} O.~Reparaz, J.~Balasch, I.~Verbauwhede. \emph{Dude, is my code constant time?} DATE 2017, pp.~1697--1702.
+\bibitem{wycheproof} Project Wycheproof (C2SP). \url{https://github.com/C2SP/wycheproof}.
 \end{thebibliography}
 \end{document}
