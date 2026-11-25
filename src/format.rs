@@ -1,7 +1,7 @@
 //! HC640 message container and renderers.
 //!
-//! Binary (v5):
-//!   version (1) || kdf (1) || [kdf params] || nonce (12) || ciphertext || tag (32)
+//! Binary (v6):
+//!   version (1) || kdf (1) || [kdf params] || nonce (24) || ciphertext || tag (16)
 //!
 //! Plaintext inside the ciphertext:
 //!   0x00 || message                                (unsigned)
@@ -13,21 +13,19 @@
 //!
 //!   kdf = 0  raw 256-bit key, no params
 //!   kdf = 1  Argon2id password key: m_cost KiB (u32 BE) || t_cost (u32 BE) || lanes (1) || salt (16)
-//!   kdf = 2  post-quantum public key (hybrid ML-KEM-768 + X25519): eph_x25519 (32) || mlkem_ct (1088)
+//!   kdf = 2  post-quantum public key (hybrid ML-KEM-1024 + X25519): eph_x25519 (32) || mlkem_ct (1568)
 //!
-//! Everything before the tag (including the KDF params) is covered by the MAC.
-//!
-//! Tamper detection: encrypt-then-MAC with HMAC-SHA256, checked in constant time
-//! *before* anything is decrypted. Subkeys from the 256-bit master key:
-//!   enc_key = HMAC-SHA256(master, "HC640 v3 enc")
-//!   mac_key = HMAC-SHA256(master, "HC640 v3 mac")
+//! Encryption: XHC640-Poly1305 AEAD (see `aead.rs`), with the header (everything before the
+//! ciphertext, including KDF params and nonce) as associated data. The tag is checked in
+//! constant time *before* anything is decrypted.
+//!   aead_key = HMAC-SHA256(master, "HC640 v6 aead")
 //!
 //! Then the binary is glyph-encoded and rendered as:
 //!   text  — "HC640:" followed by hieroglyphs
 //!   html  — a standalone page showing the same text large (view / print)
 
-use crate::cipher::{Hc640, KEY};
-use crate::ctr::{self, NONCE};
+use crate::aead::{self, NONCE_LEN as NONCE, TAG_LEN as TAG};
+use crate::cipher::KEY;
 use crate::glyph::{self, Symbol};
 use crate::pq;
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -37,8 +35,7 @@ use sha2::Sha256;
 type HmacSha256 = Hmac<Sha256>;
 
 pub const MAGIC: &str = "HC640:";
-pub const VERSION: u8 = 5; // v5: cipher v2 (cryptanalysis fixes)
-pub const TAG: usize = 32;
+pub const VERSION: u8 = 6; // v6: XHC640-Poly1305 AEAD, ML-KEM-1024
 pub const SALT: usize = 16;
 
 const KDF_RAW: u8 = 0;
@@ -97,10 +94,8 @@ fn hmac(key: &[u8], data: &[u8]) -> HmacSha256 {
     m
 }
 
-fn derive_subkeys(master: &[u8; KEY]) -> ([u8; KEY], [u8; KEY]) {
-    let enc = hmac(master, b"HC640 v3 enc").finalize().into_bytes().into();
-    let mac = hmac(master, b"HC640 v3 mac").finalize().into_bytes().into();
-    (enc, mac)
+fn aead_key(master: &[u8; KEY]) -> [u8; KEY] {
+    hmac(master, b"HC640 v6 aead").finalize().into_bytes().into()
 }
 
 pub fn password_to_key(password: &[u8], salt: &[u8; SALT], p: KdfParams) -> Result<[u8; KEY], String> {
@@ -164,7 +159,6 @@ pub fn seal_signed(
         }
         Secret::Identity(_) => return Err("encrypt to a public key, not with a secret key".into()),
     };
-    let (enc, mac) = derive_subkeys(&master);
     msg.extend_from_slice(nonce);
     let body = msg.len();
     match signer {
@@ -177,8 +171,8 @@ pub fn seal_signed(
         }
     }
     msg.extend_from_slice(plaintext);
-    ctr::apply(&Hc640::new(&enc), nonce, &mut msg[body..]);
-    let tag = hmac(&mac, &msg).finalize().into_bytes();
+    let (header, payload) = msg.split_at_mut(body);
+    let tag = aead::seal(&aead_key(&master), nonce, header, payload)?;
     msg.extend_from_slice(&tag);
     Ok(glyph::bytes_to_symbols(&msg))
 }
@@ -241,13 +235,10 @@ pub fn open_verified(secret: Secret, syms: &[Symbol], from: Option<&pq::PublicKe
     if msg.len() < header + NONCE + TAG {
         return Err("message too short".into());
     }
-    let (enc, mac) = derive_subkeys(&master);
-    let tag = msg.split_off(msg.len() - TAG);
-    hmac(&mac, &msg).verify_slice(&tag).map_err(|_| AUTH_FAIL)?;
-
+    let tag: [u8; TAG] = msg.split_off(msg.len() - TAG).try_into().unwrap();
     let nonce: [u8; NONCE] = msg[header..header + NONCE].try_into().unwrap();
     let mut pt = msg.split_off(header + NONCE);
-    ctr::apply(&Hc640::new(&enc), &nonce, &mut pt);
+    aead::open(&aead_key(&master), &nonce, &msg, &mut pt, &tag).map_err(|_| AUTH_FAIL)?;
     // `msg` is now exactly the envelope header that was signed.
     match pt.first() {
         Some(0) => {
@@ -386,9 +377,10 @@ mod tests {
         let mut raw = glyph::symbols_to_bytes(&syms).unwrap();
         let header_len = 2 + pq::HEADER_LEN + NONCE;
         let master = pq::decapsulate(&bob, &raw[2..2 + pq::HEADER_LEN]).unwrap();
-        let (enc, _) = derive_subkeys(&master);
         let tag_at = raw.len() - TAG;
-        ctr::apply(&Hc640::new(&enc), &N, &mut raw[header_len..tag_at]);
+        let tag: [u8; TAG] = raw[tag_at..].try_into().unwrap();
+        let (hdr_bytes, rest) = raw.split_at_mut(header_len);
+        aead::open(&aead_key(&master), &N, hdr_bytes, &mut rest[..tag_at - header_len], &tag).unwrap();
         let payload = raw[header_len..tag_at].to_vec();
 
         let mut fwd = vec![VERSION, KDF_HYBRID_PQ];
@@ -397,9 +389,8 @@ mod tests {
         fwd.extend_from_slice(&N);
         let body = fwd.len();
         fwd.extend_from_slice(&payload);
-        let (enc2, mac2) = derive_subkeys(&m2);
-        ctr::apply(&Hc640::new(&enc2), &N, &mut fwd[body..]);
-        let tag = hmac(&mac2, &fwd).finalize().into_bytes();
+        let (h2, p2) = fwd.split_at_mut(body);
+        let tag = aead::seal(&aead_key(&m2), &N, h2, p2).unwrap();
         fwd.extend_from_slice(&tag);
         let fwd = glyph::bytes_to_symbols(&fwd);
 

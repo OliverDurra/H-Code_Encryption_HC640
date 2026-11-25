@@ -1,12 +1,33 @@
-use hc640::{cipher::Hc640, ctr};
+//! XHC640-Poly1305 vs XChaCha20-Poly1305 throughput, plus a timing-leak check.
+//! Run: cargo run --release --example bench
+use chacha20poly1305::aead::{AeadInOut, KeyInit};
+use chacha20poly1305::XChaCha20Poly1305;
+use hc640::{aead, cipher::Hc640};
 use std::time::Instant;
-fn main() {
-    let c = Hc640::new(&[7u8; 32]);
-    let mut data = vec![0u8; 32 << 20];
+
+fn mbps(bytes: usize, f: impl FnOnce()) -> f64 {
     let t = Instant::now();
-    ctr::apply(&c, &[1u8; 12], &mut data);
-    println!("CTR throughput: {:.1} MB/s (sink {})", data.len() as f64 / t.elapsed().as_secs_f64() / 1e6, data[0]);
-    // dudect-style: fixed all-zero key/plaintext vs random, randomly interleaved
+    f();
+    bytes as f64 / t.elapsed().as_secs_f64() / 1e6
+}
+
+fn main() {
+    let key = [7u8; 32];
+    let nonce = [1u8; 24];
+    println!("{:<14} {:>22} {:>22}", "message size", "XHC640-Poly1305 MB/s", "XChaCha20-Poly1305 MB/s");
+    for (size, reps) in [(64usize, 20_000usize), (1024, 4_000), (64 << 10, 100), (16 << 20, 1)] {
+        let mut buf = vec![0u8; size];
+        let hk = aead::XHc640Poly1305::new(&key);
+        let h = mbps(size * reps, || for _ in 0..reps { std::hint::black_box(hk.seal(&nonce, b"", &mut buf).unwrap()); });
+        let c = XChaCha20Poly1305::new(&key.into());
+        let x = mbps(size * reps, || for _ in 0..reps {
+            std::hint::black_box(c.encrypt_inout_detached(&nonce.into(), b"", (&mut buf[..]).into()).unwrap());
+        });
+        println!("{:<14} {:>22.1} {:>22.1}   ({:.0}x)", format!("{size} B"), h, x, x / h);
+    }
+
+    // dudect-style: fixed all-zero blocks vs random, randomly interleaved
+    let c = Hc640::new(&key);
     let mut rng = 0x1234_5678_9abc_def0u64;
     let mut next = || { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; rng };
     let (mut z, mut r) = (Vec::new(), Vec::new());
@@ -23,5 +44,5 @@ fn main() {
     let stats = |v: &mut Vec<f64>| { v.sort_by(|x, y| x.partial_cmp(y).unwrap()); v.truncate(v.len() * 9 / 10);
         let m = v.iter().sum::<f64>() / v.len() as f64; (m, v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / v.len() as f64, v.len() as f64) };
     let (m0, v0, n0) = stats(&mut z); let (m1, v1, n1) = stats(&mut r);
-    println!("zeros {m0:.0} ns, random {m1:.0} ns per 8 blocks, Welch t = {:.2} (|t| < 4.5: no leak detected)", (m0 - m1) / (v0 / n0 + v1 / n1).sqrt());
+    println!("\ntiming: zeros {m0:.0} ns, random {m1:.0} ns per 8 blocks, Welch t = {:.2} (|t| < 4.5: no leak detected)", (m0 - m1) / (v0 / n0 + v1 / n1).sqrt());
 }

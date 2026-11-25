@@ -1,23 +1,29 @@
 # H-Code Encryption — HC640
 
-> **Experimental side project.** HC640 is a home-grown cipher that has not been cryptanalyzed.
-> Do not use it to protect real data.
+> **Experimental.** HC640 is a home-grown cipher. It has had no outside review. Do not use it to protect real data.
+
+The goal: **XHC640-Poly1305** as a successor to XChaCha20-Poly1305, inside a hybrid post-quantum stack.
+
+```
+  XHC640-Poly1305 AEAD        (HC640 cipher + Poly1305; same construction as XChaCha20-Poly1305)
++ ML-KEM-1024 + X25519        (hybrid key exchange, NIST category 5)
++ ML-DSA-65 + Ed25519         (hybrid signatures, NIST category 3)
++ Argon2id                    (password keys)
+→ 640-hieroglyph encoding
+```
 
 ## Design
 
 | Layer | Choice |
 |---|---|
-| Block cipher | 16-round substitution-permutation network, 128-bit block, 256-bit key |
+| Block cipher | HC640: 16-round SPN, 128-bit block, 256-bit key |
 | S-box | GF(2^8) inverse + affine map, constant `0xC5`; computed bitsliced (no tables), 8 blocks at a time |
-| Permutation | byte `i` ← byte `5i mod 16` (each word gets one byte from every word) |
-| Mix | invertible rotate-XOR across four 32-bit words, 2 passes (byte branch number 8, proven) |
+| Linear layer | byte permutation `i ← 5i mod 16`, then rotate-XOR word mix × 2 (branch number 8, proven) |
 | Key schedule | 256-bit Feistel; round function = 2 key-less HC640 rounds + constant |
-| Mode | CTR: 96-bit random nonce + 32-bit counter |
-| Tamper detection | Encrypt-then-MAC, HMAC-SHA256 (32-byte tag), checked before decrypting |
+| AEAD | **XHC640-Poly1305**: 24-byte random-safe nonce, 16-byte tag, associated data. Spec: [docs/SPEC.md](docs/SPEC.md) |
 | Password keys | Argon2id, 64 MiB, 3 passes, random 16-byte salt; params stored in the message |
-| Post-quantum public keys | Hybrid ML-KEM-768 (FIPS 203) + X25519, secrets combined with HMAC-SHA256 |
+| Public keys | Hybrid ML-KEM-1024 (FIPS 203) + X25519, secrets combined with HMAC-SHA256 |
 | Signatures | Hybrid ML-DSA-65 (FIPS 204) + Ed25519, both must verify; sign-then-encrypt, bound to the envelope |
-| Subkeys | enc and MAC keys derived from the master key via HMAC-SHA256 |
 | Output | 640 hieroglyphs (U+13000–U+1327F), 8 bytes → 7 glyphs (9.14 bits/glyph) |
 
 ## Usage
@@ -48,28 +54,53 @@ $B fingerprint alice.pub     # compare with Alice in person / by phone before tr
 `--password-file PATH` reads the password from a file, for scripts. There is no
 `--password VALUE` flag on purpose: command-line arguments leak into shell history and `ps`.
 
-## Post-quantum status
+## XHC640-Poly1305 vs XChaCha20-Poly1305
 
-- Symmetric parts (256-bit HC640 key, HMAC-SHA256, Argon2id) are already quantum-resistant:
-  Grover's algorithm cuts a 256-bit key to ~128-bit strength, still out of reach.
-- Public-key mode uses a hybrid: ML-KEM-768 *and* X25519. Breaking it takes breaking both.
-- Cost: a post-quantum message carries ~1050 extra glyphs (the 1088-byte ML-KEM ciphertext).
-- Signatures: hybrid ML-DSA-65 + Ed25519. A forger must break both.
-- Cost: a signature adds ~2,975 glyphs (ML-DSA-65 signatures are 3,309 bytes). A signed post-quantum
-  "hi" is ~4,000 glyphs vs ~1,030 unsigned and 49 with a shared key.
-- Trust: a signature proves the message came from whoever holds that `.sec`. It can't prove the
-  `.pub` you have is really theirs. Check the fingerprint with them directly.
-- Old `HC640-*-1` key files still encrypt/decrypt but can't sign; make new keys with `pq-keygen`.
+Measured on this machine (`cargo run --release --example bench`):
 
-## Known gaps
+| Message | XHC640-Poly1305 | XChaCha20-Poly1305 | Gap |
+|---|---|---|---|
+| 64 B | 1.2 MB/s | 36 MB/s | 30× |
+| 1 KiB | 9.3 MB/s | 436 MB/s | 47× |
+| 64 KiB | 15.6 MB/s | 1,278 MB/s | 82× |
+| 16 MiB | 15.5 MB/s | 1,121 MB/s | 72× |
 
-- Tamper detection uses HMAC-SHA256, not a homemade MAC, so integrity holds even if the HC640 cipher is weak. Secrecy still rests on HC640.
+| | XHC640-Poly1305 | XChaCha20-Poly1305 |
+|---|---|---|
+| Key / nonce / tag | 256 / 192 / 128 bits | 256 / 192 / 128 bits |
+| Random nonces safe | yes | yes |
+| Constant-time in software | yes (bitsliced) | yes (add-rotate-XOR) |
+| Quantum resistance (Grover) | ~128-bit | ~128-bit |
+| Speed | **30–80× slower** | baseline |
+| Public cryptanalysis | 3 rounds in our own tests (of 16) | 7 rounds of 20 in the best published attacks, after 15+ years |
+| Standards | none | IETF draft, RFC 8439 base, used by WireGuard, TLS, age |
 
-- Password strength is on you: Argon2id slows guessing, it can't save a weak password.
-- Constant-time by construction (no tables, no secret-dependent branches or indices), checked with a
-  dudect-style timing test (`cargo run --release --example bench`). The Rust compiler gives no formal
-  guarantee, and that test is not proof; re-check on each platform you care about.
-- Speed: ~15 MB/s CTR (was ~80 MB/s with lookup tables). That's the usual cost of software constant-time.
-- Cryptanalysis round 1 found two flaws (weak mixing layer, weak key schedule); both are fixed. Current
-  margin: best attack found reaches 3 of 16 rounds (a theoretical linear distinguisher), and single
-  trails over 6+ rounds are provably out of reach. See [docs/CRYPTANALYSIS.md](docs/CRYPTANALYSIS.md).
+**What it would take to actually replace XChaCha20-Poly1305:**
+1. **Speed.** The bitsliced S-box and the per-message key schedule are the costs.
+   ChaCha has neither. Closing a 30–80× gap probably needs a redesign (an ARX round, or an
+   S-box built for bitslicing), not tuning.
+2. **Independent cryptanalysis**, published and lasting years.
+3. **Standardization.**
+
+## Security notes
+
+- **Integrity now depends on HC640.** Poly1305's one-time key comes from the HC640 keystream, the same
+  as in ChaCha20-Poly1305. A break in HC640 breaks both secrecy and tamper detection. (Versions ≤ 5 used
+  HMAC-SHA256, whose integrity held even if HC640 failed. That was safer, but not an XChaCha-style AEAD.)
+- **Post-quantum:** symmetric parts give ~128-bit security against Grover. The public-key layer is the
+  ML-KEM-1024 + X25519 and ML-DSA-65 + Ed25519 hybrid; breaking it means breaking both halves.
+- **Size:** a post-quantum message carries ~1,440 glyphs of overhead (the ML-KEM-1024 ciphertext is 1,568 bytes).
+  A signature adds ~2,975 more. With a shared key the overhead is ~42 glyphs.
+- **Trust:** a signature proves who holds the `.sec`, not that the `.pub` you have is theirs. Compare fingerprints.
+- **Constant-time:** by construction, checked with a dudect-style timing test. That test is not proof;
+  re-check on each platform.
+- **Cryptanalysis:** round 1 found two flaws (weak mixing layer, weak key schedule); both are fixed.
+  The best attack found reaches 3 of 16 rounds, and single trails over 6+ rounds are provably out of reach.
+  See [docs/CRYPTANALYSIS.md](docs/CRYPTANALYSIS.md).
+
+## Known gaps (from comparing with DataLock)
+
+- `.sec` files are not passphrase-encrypted (they rely on 0600 permissions).
+- Whole message is held in memory (no chunked streaming).
+- One recipient per message.
+- No Wycheproof vectors or fuzzing yet.

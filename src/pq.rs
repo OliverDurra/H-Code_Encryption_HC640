@@ -1,4 +1,4 @@
-//! Post-quantum public-key mode: hybrid ML-KEM-768 (NIST FIPS 203) + X25519.
+//! Post-quantum public-key mode: hybrid ML-KEM-1024 (NIST FIPS 203, category 5) + X25519.
 //!
 //! The sender encapsulates to the recipient's public key with *both* algorithms and
 //! combines the two shared secrets (X-Wing-style combiner):
@@ -9,7 +9,7 @@
 //! breaks X25519 but not ML-KEM; an unexpected flaw in the newer ML-KEM is still covered
 //! by X25519.
 //!
-//! Wire header (after version || kdf=2):  eph_x25519_pub (32) || mlkem_ciphertext (1088)
+//! Wire header (after version || kdf=2):  eph_x25519_pub (32) || mlkem_ciphertext (1568)
 //!
 //! Signatures: hybrid ML-DSA-65 (NIST FIPS 204) + Ed25519. Both must verify.
 //! Signature block: signer fingerprint (32) || ed25519 sig (64) || ml-dsa-65 sig (3309)
@@ -19,14 +19,14 @@ use ed25519_dalek::Signer as _;
 use hmac::{Hmac, Mac};
 use ml_dsa::{Keypair as _, MlDsa65};
 use ml_kem::kem::{Decapsulate, Encapsulate, FromSeed, KeyExport, TryKeyInit};
-use ml_kem::{EncapsulationKey, MlKem768};
+use ml_kem::{EncapsulationKey, MlKem1024};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{x25519, X25519_BASEPOINT_BYTES};
 
 pub const X_LEN: usize = 32;
 pub const SEED_LEN: usize = 64;
-pub const EK_LEN: usize = 1184;
-pub const CT_LEN: usize = 1088;
+pub const EK_LEN: usize = 1568;
+pub const CT_LEN: usize = 1568;
 pub const HEADER_LEN: usize = X_LEN + CT_LEN;
 
 pub const ED_PUB_LEN: usize = 32;
@@ -39,11 +39,12 @@ pub const SIG_BLOCK_LEN: usize = FP_LEN + ED_SIG_LEN + DSA_SIG_LEN;
 /// ML-DSA context string (domain separation, FIPS 204).
 const DSA_CTX: &[u8] = b"HC640 v4 signature";
 
-// v1 files: encryption keys only. v2 files: encryption + signing keys.
-const PUB_PREFIX_V1: &str = "HC640-PUBLIC-1:";
-const SEC_PREFIX_V1: &str = "HC640-SECRET-1:";
-const PUB_PREFIX: &str = "HC640-PUBLIC-2:";
-const SEC_PREFIX: &str = "HC640-SECRET-2:";
+// v3 files: ML-KEM-1024 + X25519 encryption keys, ML-DSA-65 + Ed25519 signing keys.
+// (v1/v2 used ML-KEM-768; those keys are not compatible and are rejected with a clear message.)
+const PUB_PREFIX: &str = "HC640-PUBLIC-3:";
+const SEC_PREFIX: &str = "HC640-SECRET-3:";
+const OLD_PREFIXES: [&str; 4] = ["HC640-PUBLIC-1:", "HC640-PUBLIC-2:", "HC640-SECRET-1:", "HC640-SECRET-2:"];
+const OLD_KEY: &str = "old HC640 key file (ML-KEM-768); make a new one with `hc640 pq-keygen`";
 
 struct VerifyKeys {
     ed: [u8; ED_PUB_LEN],
@@ -102,7 +103,7 @@ impl SecretKey {
     }
 
     pub fn public(&self) -> PublicKey {
-        let (_, ek) = MlKem768::from_seed(&self.seed.into());
+        let (_, ek) = MlKem1024::from_seed(&self.seed.into());
         let verify = self.sign.map(|(ed, dsa)| VerifyKeys {
             ed: ed25519_dalek::SigningKey::from_bytes(&ed).verifying_key().to_bytes(),
             dsa: ml_dsa::SigningKey::<MlDsa65>::from_seed(&dsa.into()).verifying_key().encode().to_vec(),
@@ -137,13 +138,10 @@ impl SecretKey {
 
     pub fn from_text(s: &str) -> Result<Self, String> {
         let s = s.trim();
-        let (b, v2) = if let Some(h) = s.strip_prefix(SEC_PREFIX) {
-            (unhex(h)?, true)
-        } else if let Some(h) = s.strip_prefix(SEC_PREFIX_V1) {
-            (unhex(h)?, false)
-        } else {
-            return Err("not an HC640 secret key".into());
-        };
+        if OLD_PREFIXES.iter().any(|p| s.starts_with(p)) {
+            return Err(OLD_KEY.into());
+        }
+        let (b, v2) = (unhex(s.strip_prefix(SEC_PREFIX).ok_or("not an HC640 secret key")?)?, true);
         let want = X_LEN + SEED_LEN + if v2 { 64 } else { 0 };
         if b.len() != want {
             return Err("secret key has wrong length".into());
@@ -194,19 +192,16 @@ impl PublicKey {
 
     pub fn from_text(s: &str) -> Result<Self, String> {
         let s = s.trim();
-        let (b, v2) = if let Some(h) = s.strip_prefix(PUB_PREFIX) {
-            (unhex(h)?, true)
-        } else if let Some(h) = s.strip_prefix(PUB_PREFIX_V1) {
-            (unhex(h)?, false)
-        } else {
-            return Err("not an HC640 public key".into());
-        };
+        if OLD_PREFIXES.iter().any(|p| s.starts_with(p)) {
+            return Err(OLD_KEY.into());
+        }
+        let (b, v2) = (unhex(s.strip_prefix(PUB_PREFIX).ok_or("not an HC640 public key")?)?, true);
         let want = X_LEN + EK_LEN + if v2 { ED_PUB_LEN + DSA_PUB_LEN } else { 0 };
         if b.len() != want {
             return Err("public key has wrong length".into());
         }
         let ek = b[X_LEN..X_LEN + EK_LEN].to_vec();
-        EncapsulationKey::<MlKem768>::new_from_slice(&ek).map_err(|_| "invalid ML-KEM public key")?;
+        EncapsulationKey::<MlKem1024>::new_from_slice(&ek).map_err(|_| "invalid ML-KEM public key")?;
         let verify = v2.then(|| {
             let o = X_LEN + EK_LEN;
             VerifyKeys { ed: b[o..o + ED_PUB_LEN].try_into().unwrap(), dsa: b[o + ED_PUB_LEN..].to_vec() }
@@ -234,7 +229,7 @@ pub fn encapsulate(pk: &PublicKey) -> Result<(Vec<u8>, [u8; 32]), String> {
     if ss_x == [0u8; 32] {
         return Err("recipient X25519 key is invalid (low-order point)".into());
     }
-    let ek = EncapsulationKey::<MlKem768>::new_from_slice(&pk.ek).map_err(|_| "invalid ML-KEM public key")?;
+    let ek = EncapsulationKey::<MlKem1024>::new_from_slice(&pk.ek).map_err(|_| "invalid ML-KEM public key")?;
     let (ct, ss_m) = ek.encapsulate();
     let mut header = eph_pub.to_vec();
     header.extend_from_slice(&ct);
@@ -252,7 +247,7 @@ pub fn decapsulate(sk: &SecretKey, header: &[u8]) -> Result<[u8; 32], String> {
     if ss_x == [0u8; 32] {
         return Err("invalid ephemeral key in message".into());
     }
-    let (dk, _) = MlKem768::from_seed(&sk.seed.into());
+    let (dk, _) = MlKem1024::from_seed(&sk.seed.into());
     // ML-KEM decapsulation never fails: a tampered ciphertext yields a pseudorandom
     // key (implicit rejection), which then fails the HMAC check.
     let ss_m = dk.decapsulate_slice(&header[X_LEN..]).map_err(|_| "bad ML-KEM ciphertext length")?;

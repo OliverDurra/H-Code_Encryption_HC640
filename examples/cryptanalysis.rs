@@ -381,9 +381,10 @@ fn related_key(rounds: usize, n: usize) -> f64 {
 
 // ---------- 8. CTR keystream statistics ----------
 fn keystream_report() {
-    println!("\n== 8. CTR keystream statistics (64 MiB, all-zero key, zero nonce = worst-case structured input) ==");
+    println!("\n== 8. XHC640-Poly1305 keystream statistics (64 MiB, all-zero key, zero nonce = worst-case structured input) ==");
     let mut data = vec![0u8; 64 << 20];
-    hc640::ctr::apply(&Hc640::new(&[0u8; 32]), &[0u8; 12], &mut data);
+    // XHC640-Poly1305 encryption of zeros = raw keystream
+    hc640::aead::seal(&[0u8; 32], &[0u8; 24], b"", &mut data).unwrap();
     let n = data.len() as f64;
     let ones: u64 = data.iter().map(|b| b.count_ones() as u64).sum();
     let z_mono = (ones as f64 - n * 4.0) / (n * 2.0).sqrt();
