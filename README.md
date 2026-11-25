@@ -431,3 +431,9 @@ X25519 key used to load, and only failed at encryption time. Sources and SHA-256
 - No independent security audit yet.
 - HC640's cipher (v3, AVX2) is 13–15× slower than ChaCha20. Matching it would need a different kind of cipher.
 - Cipher v3 can't open files made with v2 (messages, streams, protected keys, pairing records).
+
+## License
+
+HC640 is released under the [MIT License](LICENSE). Third-party material keeps its own terms:
+- Wycheproof test vectors (`tests/vectors/wycheproof/`): Apache-2.0, see the LICENSE in that directory.
+- The word list (`data/hc640_words.txt`): derived from the BIP-39 English word list.
