@@ -2,9 +2,9 @@
 //!
 //! ```text
 //! header  = "HC640STR" || version (1) || kdf block (kdf byte || params) || nonce_prefix (16)
-//!           || suite (1) || chunk_log2 (1) || signed (1)
+//!           || suite (1) || chunk_log2 (1) || signed (1) || plane (1)
 //! H       = SHA-256(header)
-//! k       = HMAC-SHA256(master, "HC640 stream v1")
+//! k       = HMAC-SHA256(master, "HC640 stream v2" || plane)
 //! chunk i = suite::seal(suite, k, nonce = nonce_prefix || BE64(i), aad = H || BE64(i) || final, data_i)
 //! trailer = (if signed) suite::seal(..., i = n, aad = H || BE64(n) || 0x02,
 //!            signature block over  header || signer fingerprint || SHA-256(all plaintext))
@@ -20,15 +20,14 @@
 //! stream is only detected when the reader reaches it, so callers must treat output as invalid
 //! unless `decrypt` returns Ok. The CLI's `--out` writes to a temp file and renames on success.
 
-use crate::format::{self, KdfParams, Secret, SALT};
+use crate::format::{self, KdfParams, Plane, Secret, SALT};
 use crate::pq;
 use crate::suite::{self, Suite};
-use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 
 pub const MAGIC: &[u8; 8] = b"HC640STR";
-pub const VERSION: u8 = 3; // v3: hybrid KEM combiner hashes the ML-KEM ciphertext (v2: cipher v3)
+pub const VERSION: u8 = 4; // v4: color-coded planes (v3: combiner hashes the ML-KEM ciphertext)
 pub const DEFAULT_CHUNK_LOG2: u8 = 16; // 64 KiB
 const MIN_CHUNK_LOG2: u8 = 10;
 const MAX_CHUNK_LOG2: u8 = 24;
@@ -36,10 +35,8 @@ const FLAG_MORE: u8 = 0;
 const FLAG_FINAL: u8 = 1;
 const FLAG_SIG: u8 = 2;
 
-fn stream_key(master: &[u8; 32]) -> [u8; 32] {
-    let mut m = Hmac::<Sha256>::new_from_slice(master).expect("any key length");
-    m.update(b"HC640 stream v1");
-    m.finalize().into_bytes().into()
+fn stream_key(master: &[u8; 32], plane: Plane) -> [u8; 32] {
+    format::plane_key(master, b"HC640 stream v2", plane)
 }
 
 fn nonce(prefix: &[u8; 16], i: u64) -> [u8; 24] {
@@ -63,6 +60,7 @@ pub struct Info {
     pub bytes: u64,
     pub signer: Option<[u8; pq::FP_LEN]>,
     pub verified: bool,
+    pub plane: Plane,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -71,6 +69,7 @@ pub fn encrypt<R: Read, W: Write>(
     salt: &[u8; SALT],
     kdf: KdfParams,
     suite: Suite,
+    plane: Plane,
     chunk_log2: u8,
     signer: Option<&pq::SecretKey>,
     mut input: R,
@@ -86,9 +85,9 @@ pub fn encrypt<R: Read, W: Write>(
     header.push(VERSION);
     header.extend_from_slice(&block);
     header.extend_from_slice(&prefix);
-    header.extend_from_slice(&[suite as u8, chunk_log2, signer.is_some() as u8]);
+    header.extend_from_slice(&[suite as u8, chunk_log2, signer.is_some() as u8, plane as u8]);
     let h: [u8; 32] = Sha256::digest(&header).into();
-    let k = stream_key(&master);
+    let k = stream_key(&master, plane);
     out.write_all(&header).map_err(io)?;
 
     let c = 1usize << chunk_log2;
@@ -154,8 +153,9 @@ pub fn is_stream(prefix: &[u8]) -> bool {
 }
 
 /// Decrypts a stream. Plaintext is written as each chunk authenticates; the result is valid
-/// ONLY if this returns Ok. With `from`, the stream must be signed by that key.
-pub fn decrypt<R: Read, W: Write>(secret: Secret, from: Option<&pq::PublicKey>, mut input: R, mut out: W) -> Result<Info, String> {
+/// ONLY if this returns Ok. With `from`, the stream must be signed by that key. With `expect`,
+/// it must be sealed for that plane (checked before any plaintext is written).
+pub fn decrypt<R: Read, W: Write>(secret: Secret, from: Option<&pq::PublicKey>, expect: Option<Plane>, mut input: R, mut out: W) -> Result<Info, String> {
     const AUTH_FAIL: &str = "authentication failed: wrong key/password, or the stream was tampered with or truncated";
     let mut header = read_exact(&mut input, MAGIC.len() + 2)?;
     if &header[..MAGIC.len()] != MAGIC {
@@ -173,7 +173,7 @@ pub fn decrypt<R: Read, W: Write>(secret: Secret, from: Option<&pq::PublicKey>, 
         None
     };
     let plen = format::kdf_params_len(kdf_byte, count).ok_or_else(|| format!("unknown key type {kdf_byte}"))?;
-    header.extend(read_exact(&mut input, plen - count.is_some() as usize + 16 + 3)?);
+    header.extend(read_exact(&mut input, plen - count.is_some() as usize + 16 + 4)?);
     let kb = MAGIC.len() + 1;
     let master = format::kdf_open(&header[kb..kb + 1 + plen], secret)?;
     let rest = &header[kb + 1 + plen..];
@@ -191,8 +191,12 @@ pub fn decrypt<R: Read, W: Write>(secret: Secret, from: Option<&pq::PublicKey>, 
     if from.is_some() && !signed {
         return Err("stream is NOT signed, but a sender (--from) was required".into());
     }
+    let plane = Plane::from_byte(rest[19]).map_err(|_| AUTH_FAIL)?;
+    // The plane byte is in H, so a relabelled header fails on the first chunk. Refusing an
+    // unwanted plane here means no plaintext from the wrong zone is ever written.
+    format::check_plane(plane, expect)?;
     let h: [u8; 32] = Sha256::digest(&header).into();
-    let k = stream_key(&master);
+    let k = stream_key(&master, plane);
     let ov = suite.overhead();
     let sealed_chunk = (1usize << chunk_log2) + ov;
     let trailer = if signed { pq::SIG_BLOCK_LEN + ov } else { 0 };
@@ -242,7 +246,7 @@ pub fn decrypt<R: Read, W: Write>(secret: Secret, from: Option<&pq::PublicKey>, 
         return Err(AUTH_FAIL.into());
     }
     out.flush().map_err(io)?;
-    Ok(Info { bytes: total, signer, verified })
+    Ok(Info { bytes: total, signer, verified, plane })
 }
 
 #[cfg(test)]
@@ -255,18 +259,18 @@ mod tests {
 
     fn enc(data: &[u8], suite: Suite, signer: Option<&pq::SecretKey>) -> Vec<u8> {
         let mut out = Vec::new();
-        encrypt(Secret::Key(&K), &S, KdfParams::default(), suite, SMALL, signer, data, &mut out).unwrap();
+        encrypt(Secret::Key(&K), &S, KdfParams::default(), suite, Plane::None, SMALL, signer, data, &mut out).unwrap();
         out
     }
 
     fn dec(stream: &[u8], from: Option<&pq::PublicKey>) -> Result<(Vec<u8>, Info), String> {
         let mut out = Vec::new();
-        let info = decrypt(Secret::Key(&K), from, stream, &mut out)?;
+        let info = decrypt(Secret::Key(&K), from, None, stream, &mut out)?;
         Ok((out, info))
     }
 
     fn header_len() -> usize {
-        MAGIC.len() + 2 + 16 + 3
+        MAGIC.len() + 2 + 16 + 4
     }
 
     #[test]
@@ -351,24 +355,24 @@ mod tests {
         let people: Vec<pq::SecretKey> = (0..2).map(|_| pq::SecretKey::generate()).collect();
         let pubs: Vec<pq::PublicKey> = people.iter().map(|k| k.public()).collect();
         let mut s = Vec::new();
-        encrypt(Secret::Recipients(&pubs), &S, KdfParams::default(), Suite::Cascade, SMALL, None, &[4u8; 2500][..], &mut s).unwrap();
+        encrypt(Secret::Recipients(&pubs), &S, KdfParams::default(), Suite::Cascade, Plane::None, SMALL, None, &[4u8; 2500][..], &mut s).unwrap();
         for p in &people {
             let mut out = Vec::new();
-            decrypt(Secret::Identity(p), None, &s[..], &mut out).unwrap();
+            decrypt(Secret::Identity(p), None, None, &s[..], &mut out).unwrap();
             assert_eq!(out, vec![4u8; 2500]);
         }
-        assert!(decrypt(Secret::Identity(&pq::SecretKey::generate()), None, &s[..], &mut Vec::new()).is_err());
+        assert!(decrypt(Secret::Identity(&pq::SecretKey::generate()), None, None, &s[..], &mut Vec::new()).is_err());
     }
 
     #[test]
     fn wrong_key_and_post_quantum() {
         let s = enc(b"hello", Suite::Cascade, None);
-        assert!(decrypt(Secret::Key(&[0u8; 32]), None, &s[..], &mut Vec::new()).is_err());
+        assert!(decrypt(Secret::Key(&[0u8; 32]), None, None, &s[..], &mut Vec::new()).is_err());
         let bob = pq::SecretKey::generate();
         let mut ps = Vec::new();
-        encrypt(Secret::Recipient(&bob.public()), &S, KdfParams::default(), Suite::Cascade, SMALL, None, &[9u8; 3000][..], &mut ps).unwrap();
+        encrypt(Secret::Recipient(&bob.public()), &S, KdfParams::default(), Suite::Cascade, Plane::None, SMALL, None, &[9u8; 3000][..], &mut ps).unwrap();
         let mut out = Vec::new();
-        decrypt(Secret::Identity(&bob), None, &ps[..], &mut out).unwrap();
+        decrypt(Secret::Identity(&bob), None, None, &ps[..], &mut out).unwrap();
         assert_eq!(out, vec![9u8; 3000]);
     }
 
@@ -398,9 +402,27 @@ mod tests {
         }
         let size = 4u64 << 20;
         let mut sealed = Vec::new();
-        encrypt(Secret::Key(&K), &S, KdfParams::default(), Suite::Hc640, DEFAULT_CHUNK_LOG2, None, Gen(size), &mut sealed).unwrap();
+        encrypt(Secret::Key(&K), &S, KdfParams::default(), Suite::Hc640, Plane::None, DEFAULT_CHUNK_LOG2, None, Gen(size), &mut sealed).unwrap();
         let mut c = Count(0, Sha256::new());
-        let info = decrypt(Secret::Key(&K), None, &sealed[..], &mut c).unwrap();
+        let info = decrypt(Secret::Key(&K), None, None, &sealed[..], &mut c).unwrap();
         assert_eq!((info.bytes, c.0), (size, size));
+    }
+
+    #[test]
+    fn stream_planes() {
+        let data = vec![5u8; 3000];
+        let mut s = Vec::new();
+        encrypt(Secret::Key(&K), &S, KdfParams::default(), Suite::CascadeV4, Plane::Purple, SMALL, None, &data[..], &mut s).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(decrypt(Secret::Key(&K), None, Some(Plane::Purple), &s[..], &mut out).unwrap().plane, Plane::Purple);
+        assert_eq!(out, data);
+        // Wrong plane: refused before any plaintext is written.
+        let mut out = Vec::new();
+        assert!(decrypt(Secret::Key(&K), None, Some(Plane::Green), &s[..], &mut out).unwrap_err().contains("purple plane"));
+        assert!(out.is_empty());
+        // Relabel the header (plane is its last byte): the first chunk fails.
+        let mut t = s.clone();
+        t[header_len() - 1] = Plane::Green as u8;
+        assert!(decrypt(Secret::Key(&K), None, Some(Plane::Green), &t[..], &mut Vec::new()).unwrap_err().contains("authentication failed"));
     }
 }

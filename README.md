@@ -313,6 +313,30 @@ goes to stdout as each chunk verifies. That's needed for piping, but if `decrypt
 what it wrote. `decrypt` detects streams automatically. Glyph and ASCII text stay for messages: for big
 files they'd be 1.3–2.6× larger.
 
+## Color-coded planes
+
+```sh
+hc640 encrypt --to bob.pub --sign alice.sec --plane red < infra.cfg > infra.hc640
+hc640 decrypt --identity bob.sec --from alice.pub --plane red < infra.hc640
+```
+
+Messages and streams can be sealed for one of five planes: **Blue, Red, Yellow, Purple, Green**. They
+mirror the color-coded traffic zones of a network (for example, internet, own infrastructure, LAN/admin,
+unclassified, audit logs). Each plane derives its own key from the same secret, and the plane is
+authenticated. With `--plane` on decrypt, HC640 refuses a message for any other plane, or for no plane.
+Without it, any plane opens and is reported on stderr.
+
+| Attempt | Result |
+|---|---|
+| Open a Red message where Blue is required | refused: `message is for the red plane, but the blue plane was required` |
+| Rewrite the plane byte from Red to Blue | authentication fails (different key and different AAD) |
+| Stream for the wrong plane | refused before any plaintext is written |
+
+**This is key separation, not five layers of encryption.** Every plane uses the same suite (cascade-v4
+by default). Stacking five ciphers would cost about 2–3× in speed for protection that barely matters
+once two unrelated ciphers are stacked. Separating planes, by contrast, stops traffic from one zone being
+replayed or relabelled into another, and costs one HMAC per message.
+
 ## HC640v4-Poly1305 vs XChaCha20-Poly1305
 
 HC640 v4 is an add-rotate-XOR stream cipher: BLAKE2b's permutation (proven identical by a test against

@@ -54,7 +54,7 @@ fn main() {
     put("suite", "seed", &sb);
     for (name, len, chunk) in [("empty", 0usize, 10u8), ("small", 100, 10), ("multi", 3000, 10)] {
         let mut out = Vec::new();
-        hc640::stream::encrypt(Secret::Key(&key), &s, fast, suite::Suite::Cascade, chunk, None, &vec![7u8; len][..], &mut out).unwrap();
+        hc640::stream::encrypt(Secret::Key(&key), &s, fast, suite::Suite::Cascade, hc640::format::Plane::None, chunk, None, &vec![7u8; len][..], &mut out).unwrap();
         put("stream", name, &out);
     }
     let (bundle, _, _, _) = hc640::epoch::create(&alice, 999_000, 86400).unwrap();

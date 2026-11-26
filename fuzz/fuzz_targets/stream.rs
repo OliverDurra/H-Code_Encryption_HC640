@@ -8,6 +8,6 @@ mod common;
 
 fuzz_target!(|data: &[u8]| {
     let _ = stream::is_stream(data);
-    let _ = stream::decrypt(Secret::Key(&common::KEY), None, data, &mut std::io::sink());
-    let _ = stream::decrypt(Secret::Identity(common::identity()), None, data, &mut std::io::sink());
+    let _ = stream::decrypt(Secret::Key(&common::KEY), None, None, data, &mut std::io::sink());
+    let _ = stream::decrypt(Secret::Identity(common::identity()), None, None, data, &mut std::io::sink());
 });

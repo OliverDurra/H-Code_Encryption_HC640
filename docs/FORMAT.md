@@ -36,13 +36,20 @@ suite 4 (cascade-v4):  M = XChaCha20-Poly1305(k_x, nonce, A, P)
 
 Opening checks the outer tag, then the inner tag, each before that layer decrypts.
 
-## 3. Message (format version 10)
+## 3. Message (format version 11)
 
 ```
-header = version (1) = 0x0A || kdf (1) || kdf params || nonce (24) || suite (1)
-body   = suite_seal(master, nonce, A = header, payload)
+header = version (1) = 0x0B || kdf (1) || kdf params || nonce (24) || suite (1) || plane (1)
+mkey   = HMAC(master, "HC640 plane v1" || plane)
+body   = suite_seal(mkey, nonce, A = header, payload)
 message = header || body
 ```
+
+`plane` is a color-coded traffic zone: 0 none, 1 Blue, 2 Red, 3 Yellow, 4 Purple, 5 Green. Readers
+reject other values. Each plane derives an independent key from the same secret, and the plane byte
+is also in the associated data, so relabelling a message to another plane fails authentication. A
+reader may demand a plane (`--plane`); a message for any other plane, including 0, is then refused
+after authentication. Planes are key separation, not extra encryption layers.
 
 ### 3.1 Key setup (`kdf` byte)
 
@@ -100,16 +107,18 @@ ciphertext, re-encrypting a signed payload to someone else breaks the signature.
 - **ASCII:** `"HC640A:"` followed by Base64url (no padding) of the message bytes, in 76-column lines.
   Readers ignore whitespace.
 
-## 4. Stream (binary, version 3)
+## 4. Stream (binary, version 4)
 
 ```
-header = "HC640STR" || 0x03 || kdf || kdf params || nonce_prefix (16) || suite (1) || chunk_log2 (1) || signed (1)
-H      = SHA-256(header);  k = HMAC(master, "HC640 stream v1")
+header = "HC640STR" || 0x04 || kdf || kdf params || nonce_prefix (16) || suite (1) || chunk_log2 (1) || signed (1) || plane (1)
+H      = SHA-256(header);  k = HMAC(master, "HC640 stream v2" || plane)
 chunk i = suite_seal(suite, k, nonce = nonce_prefix || u64(i), A = H || u64(i) || flag, data_i)
   flag = 0 (more), 1 (last data chunk); data chunks are exactly 2^chunk_log2 bytes except the last (0..=)
 trailer (if signed) = suite_seal(suite, k, nonce_prefix || u64(n), H || u64(n) || 0x02, signature block)
   signature block = fp || ed25519 || mldsa65 over  header || fp || SHA-256(entire plaintext)
 ```
+
+A reader demanding a plane checks it before writing any plaintext.
 
 `chunk_log2` is 10..24 (default 16). The last data chunk is the one that ends at EOF, or right before
 the trailer.

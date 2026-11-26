@@ -1,5 +1,5 @@
 use hc640::epoch;
-use hc640::format::{self, KdfParams, KeyKind, Secret, Style, SALT};
+use hc640::format::{self, KdfParams, KeyKind, Plane, Secret, Style, SALT};
 use hc640::pq;
 use hc640::stream;
 use hc640::suite::Suite;
@@ -40,6 +40,13 @@ PAIRING (hotel key cards: a fresh spoken challenge every time, with a duress ans
   hc640 encrypt <SECRET> [--sign YOU.sec] [--style text|ascii|html]
                                         [--suite cascade-v4|hc640v4|cascade|hc640]   stdin -> stdout
   hc640 decrypt <SECRET> [--from THEM.pub] [--out FILE]         stdin -> stdout (or FILE)
+
+COLOR-CODED PLANES (key separation per traffic zone, not extra layers of encryption):
+  --plane blue|red|yellow|purple|green
+                          encrypt: seal for this plane; each plane gets its own key from the
+                          same secret, and the plane is authenticated.
+                          decrypt: REQUIRE this plane; a message for any other plane (or none)
+                          is refused. Without --plane, any plane opens and is reported.
 
 LARGE FILES:
   --style binary          encrypt as a chunked binary stream (64 KiB chunks, constant memory,
@@ -342,6 +349,7 @@ fn main() {
     let mut binary = false;
     let mut out_path: Option<String> = None;
     let mut suite = hc640::suite::DEFAULT;
+    let mut plane: Option<Plane> = None;
     let mut it = args.iter().skip(1);
     while let Some(a) = it.next() {
         let mut val = || it.next().unwrap_or_else(|| die(&format!("{a} needs a value"))).clone();
@@ -404,6 +412,10 @@ fn main() {
             }
             "--from" => {
                 from = Some(pq::PublicKey::from_text(&read_file(&val())).unwrap_or_else(|e| die(&e)));
+                None
+            }
+            "--plane" => {
+                plane = Some(Plane::parse(&val()).unwrap_or_else(|e| die(&e)));
                 None
             }
             "--suite" => {
@@ -840,12 +852,12 @@ fn main() {
             if binary {
                 let stdin = std::io::stdin().lock();
                 let w = std::io::BufWriter::with_capacity(1 << 20, &mut out);
-                stream::encrypt(secret(&src), &salt, KdfParams::default(), suite, stream::DEFAULT_CHUNK_LOG2, signer.as_ref(), stdin, w)
+                stream::encrypt(secret(&src), &salt, KdfParams::default(), suite, plane.unwrap_or(Plane::None), stream::DEFAULT_CHUNK_LOG2, signer.as_ref(), stdin, w)
                     .unwrap_or_else(|e| die(&e));
             } else {
                 let mut input = Vec::new();
                 std::io::stdin().read_to_end(&mut input).unwrap();
-                let syms = format::seal_with(suite, secret(&src), &random(), &salt, KdfParams::default(), &input, signer.as_ref())
+                let syms = format::seal_plane(suite, plane.unwrap_or(Plane::None), secret(&src), &random(), &salt, KdfParams::default(), &input, signer.as_ref())
                     .unwrap_or_else(|e| die(&e));
                 out.write_all(format::render(&syms, style).as_bytes()).unwrap();
             }
@@ -897,7 +909,7 @@ fn main() {
                 }
                 None => Box::new(std::io::BufWriter::with_capacity(1 << 20, &mut out)),
             };
-            let (signer_fp, verified) = if stream::is_stream(&head) {
+            let (signer_fp, verified, got_plane) = if stream::is_stream(&head) {
                 let k = head.get(stream::MAGIC.len() + 1).and_then(|b| format::kind_of_kdf_byte(*b));
                 if let Some(k) = k {
                     if k != gave {
@@ -907,8 +919,8 @@ fn main() {
                 let src = resolve(src, false);
                 let held = held_epochs(&src, keep_days);
                 let input = std::io::Cursor::new(head).chain(stdin);
-                let info = stream::decrypt(keyring_secret(&src, &held), from.as_ref(), input, &mut sink).unwrap_or_else(|e| fail(e));
-                (info.signer, info.verified)
+                let info = stream::decrypt(keyring_secret(&src, &held), from.as_ref(), plane, input, &mut sink).unwrap_or_else(|e| fail(e));
+                (info.signer, info.verified, info.plane)
             } else {
                 let mut input = head;
                 stdin.read_to_end(&mut input).unwrap_or_else(|e| fail(e.to_string()));
@@ -921,14 +933,17 @@ fn main() {
                 }
                 let src = resolve(src, false);
                 let held = held_epochs(&src, keep_days);
-                let o = format::open_verified(keyring_secret(&src, &held), &syms, from.as_ref()).unwrap_or_else(|e| fail(e));
+                let o = format::open_plane(keyring_secret(&src, &held), &syms, from.as_ref(), plane).unwrap_or_else(|e| fail(e));
                 sink.write_all(&o.plaintext).unwrap_or_else(|e| fail(e.to_string()));
-                (o.signer, o.verified)
+                (o.signer, o.verified, o.plane)
             };
             sink.flush().unwrap_or_else(|e| fail(e.to_string()));
             drop(sink);
             if let (Some(t), Some(p)) = (&tmp, &out_path) {
                 std::fs::rename(t, p).unwrap_or_else(|e| fail(format!("{p}: {e}")));
+            }
+            if got_plane != Plane::None {
+                eprintln!("hc640: plane: {}", got_plane.name());
             }
             match (signer_fp, verified) {
                 (Some(fp), true) => eprintln!("hc640: good signature from {}{}", pq::fingerprint_glyphs(&fp), trust_note(&fp)),

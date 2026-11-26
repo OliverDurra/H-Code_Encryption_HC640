@@ -1,7 +1,12 @@
 //! HC640 message container and renderers.
 //!
-//! Binary (version 10; full byte-level reference in docs/FORMAT.md):
-//!   version (1) || kdf (1) || [kdf params] || nonce (24) || suite (1) || ciphertext || tag(s)
+//! Binary (version 11; full byte-level reference in docs/FORMAT.md):
+//!   version (1) || kdf (1) || [kdf params] || nonce (24) || suite (1) || plane (1) || ciphertext || tag(s)
+//!
+//!   plane = 0 none, 1 Blue, 2 Red, 3 Yellow, 4 Purple, 5 Green (a color-coded traffic zone).
+//!   The message key is HMAC-SHA256(master, "HC640 plane v1" || plane), so each plane gets an
+//!   independent key from the same secret, and the plane byte is also in the associated data.
+//!   A message sealed for Red cannot be opened as, or relabelled to, Blue.
 //!
 //!   suite = 1  XHC640-Poly1305 (v3)                                (16-byte tag)
 //!   suite = 2  cascade: XChaCha20-Poly1305 then XHC640-Poly1305    (2 x 16-byte tags)
@@ -48,7 +53,7 @@ use argon2::{Algorithm, Argon2, Params, Version};
 
 pub const MAGIC: &str = "HC640:";
 pub const MAGIC_ASCII: &str = "HC640A:";
-pub const VERSION: u8 = 10; // v10: hybrid KEM combiner hashes the ML-KEM ciphertext (v9: cipher v3)
+pub const VERSION: u8 = 11; // v11: color-coded planes (v10: combiner hashes the ML-KEM ciphertext)
 pub const SALT: usize = 16;
 
 const KDF_RAW: u8 = 0;
@@ -85,6 +90,60 @@ impl Default for KdfParams {
     /// 64 MiB, 3 passes, 1 lane — above OWASP's Argon2id minimum (19 MiB, 2 passes).
     fn default() -> Self {
         KdfParams { m_cost_kib: 64 * 1024, t_cost: 3, lanes: 1 }
+    }
+}
+
+/// A color-coded traffic plane. Each plane derives its own key from the same secret, and a
+/// receiver can demand a plane, so traffic sealed for one zone can't be replayed into another.
+/// This is key separation, not extra layers of encryption: every plane uses the same suite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Plane {
+    None = 0,
+    Blue = 1,
+    Red = 2,
+    Yellow = 3,
+    Purple = 4,
+    Green = 5,
+}
+
+impl Plane {
+    pub const ALL: [Plane; 6] = [Plane::None, Plane::Blue, Plane::Red, Plane::Yellow, Plane::Purple, Plane::Green];
+
+    pub fn from_byte(b: u8) -> Result<Plane, String> {
+        Plane::ALL.get(b as usize).copied().ok_or_else(|| format!("unknown plane {b}"))
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Plane::None => "none",
+            Plane::Blue => "blue",
+            Plane::Red => "red",
+            Plane::Yellow => "yellow",
+            Plane::Purple => "purple",
+            Plane::Green => "green",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Plane, String> {
+        let s = s.to_ascii_lowercase();
+        Plane::ALL.iter().copied().find(|p| p.name() == s)
+            .ok_or_else(|| format!("unknown plane '{s}' (blue, red, yellow, purple, green, none)"))
+    }
+}
+
+/// Per-plane key: independent keys for every plane from one master secret.
+pub(crate) fn plane_key(master: &[u8; KEY], label: &[u8], plane: Plane) -> [u8; KEY] {
+    let mut m = Hmac::<Sha256>::new_from_slice(master).expect("any key length");
+    m.update(label);
+    m.update(&[plane as u8]);
+    m.finalize().into_bytes().into()
+}
+
+/// Refuse a message whose plane isn't the one the receiver demanded.
+pub(crate) fn check_plane(got: Plane, expect: Option<Plane>) -> Result<(), String> {
+    match expect {
+        Some(want) if want != got => Err(format!("message is for the {} plane, but the {} plane was required", got.name(), want.name())),
+        _ => Ok(()),
     }
 }
 
@@ -131,6 +190,8 @@ pub struct Opened {
     pub signer: Option<[u8; pq::FP_LEN]>,
     /// True only if signed AND verified against the expected sender's public key.
     pub verified: bool,
+    /// The plane the message was sealed for (authenticated).
+    pub plane: Plane,
 }
 
 pub fn seal(
@@ -310,11 +371,28 @@ pub fn seal_with(
     plaintext: &[u8],
     signer: Option<&pq::SecretKey>,
 ) -> Result<Vec<Symbol>, String> {
+    seal_plane(suite, Plane::None, secret, nonce, salt, kdf, plaintext, signer)
+}
+
+/// Seal for a color-coded plane.
+#[allow(clippy::too_many_arguments)]
+pub fn seal_plane(
+    suite: Suite,
+    plane: Plane,
+    secret: Secret,
+    nonce: &[u8; NONCE],
+    salt: &[u8; SALT],
+    kdf: KdfParams,
+    plaintext: &[u8],
+    signer: Option<&pq::SecretKey>,
+) -> Result<Vec<Symbol>, String> {
     let mut msg = vec![VERSION];
     let (block, master) = kdf_block(secret, salt, kdf)?;
+    let master = plane_key(&master, b"HC640 plane v1", plane);
     msg.extend_from_slice(&block);
     msg.extend_from_slice(nonce);
     msg.push(suite as u8);
+    msg.push(plane as u8);
     let body = msg.len();
     match signer {
         None => msg.push(0),
@@ -365,6 +443,11 @@ pub fn open(secret: Secret, syms: &[Symbol]) -> Result<Vec<u8>, String> {
 
 /// Opens a message. With `from`, the message MUST be signed by that key or this fails.
 pub fn open_verified(secret: Secret, syms: &[Symbol], from: Option<&pq::PublicKey>) -> Result<Opened, String> {
+    open_plane(secret, syms, from, None)
+}
+
+/// Opens a message. With `expect`, the message MUST be sealed for that plane or this fails.
+pub fn open_plane(secret: Secret, syms: &[Symbol], from: Option<&pq::PublicKey>, expect: Option<Plane>) -> Result<Opened, String> {
     const AUTH_FAIL: &str = "authentication failed: wrong key/password or message was tampered with";
     let mut msg = glyph::symbols_to_bytes(syms).map_err(|_| AUTH_FAIL)?;
     if msg.len() < 2 {
@@ -375,13 +458,17 @@ pub fn open_verified(secret: Secret, syms: &[Symbol], from: Option<&pq::PublicKe
     }
     let header = 2 + kdf_params_len(msg[1], msg.get(2).copied()).ok_or_else(|| format!("unknown key type {}", msg[1]))?;
     let master = kdf_open(msg.get(1..header).ok_or("message too short")?, secret)?;
-    if msg.len() < header + NONCE + 1 + TAG {
+    if msg.len() < header + NONCE + 2 + TAG {
         return Err("message too short".into());
     }
     let nonce: [u8; NONCE] = msg[header..header + NONCE].try_into().unwrap();
     let suite = Suite::from_byte(msg[header + NONCE])?;
-    let sealed = msg.split_off(header + NONCE + 1);
+    let plane = Plane::from_byte(msg[header + NONCE + 1]).map_err(|_| AUTH_FAIL)?;
+    let master = plane_key(&master, b"HC640 plane v1", plane);
+    let sealed = msg.split_off(header + NONCE + 2);
     let mut pt = suite::open(suite, &master, &nonce, &msg, sealed).map_err(|_| AUTH_FAIL)?;
+    // Checked after authentication, so the plane reported is the one the sender actually chose.
+    check_plane(plane, expect)?;
     // `msg` is now exactly the envelope header that was signed.
     match pt.first() {
         Some(0) => {
@@ -389,7 +476,7 @@ pub fn open_verified(secret: Secret, syms: &[Symbol], from: Option<&pq::PublicKe
                 return Err("message is NOT signed, but a sender (--from) was required".into());
             }
             pt.remove(0);
-            Ok(Opened { plaintext: pt, signer: None, verified: false })
+            Ok(Opened { plaintext: pt, signer: None, verified: false, plane })
         }
         Some(1) if pt.len() > pq::SIG_BLOCK_LEN => {
             let message = pt.split_off(1 + pq::SIG_BLOCK_LEN);
@@ -398,7 +485,7 @@ pub fn open_verified(secret: Secret, syms: &[Symbol], from: Option<&pq::PublicKe
             if let Some(pk) = from {
                 pk.verify(&signed_data(&msg, &fp, &message), block)?;
             }
-            Ok(Opened { plaintext: message, signer: Some(fp), verified: from.is_some() })
+            Ok(Opened { plaintext: message, signer: Some(fp), verified: from.is_some(), plane })
         }
         _ => Err("malformed message payload".into()),
     }
@@ -544,8 +631,8 @@ mod tests {
         let syms = seal_signed(Secret::Recipient(&bob.public()), &N, &S, FAST, b"for Bob only", Some(&alice)).unwrap();
         // Bob extracts the raw plaintext payload (flag + sig block + message) and re-wraps it.
         let mut raw = glyph::symbols_to_bytes(&syms).unwrap();
-        let header_len = 2 + pq::HEADER_LEN + NONCE + 1;
-        let master = pq::decapsulate(&bob, &raw[2..2 + pq::HEADER_LEN]).unwrap();
+        let header_len = 2 + pq::HEADER_LEN + NONCE + 2;
+        let master = plane_key(&pq::decapsulate(&bob, &raw[2..2 + pq::HEADER_LEN]).unwrap(), b"HC640 plane v1", Plane::None);
         let sealed = raw.split_off(header_len);
         let payload = suite::open(crate::suite::DEFAULT, &master, &N, &raw, sealed).unwrap();
 
@@ -554,6 +641,8 @@ mod tests {
         fwd.extend_from_slice(&hdr);
         fwd.extend_from_slice(&N);
         fwd.push(crate::suite::DEFAULT as u8);
+        fwd.push(Plane::None as u8);
+        let m2 = plane_key(&m2, b"HC640 plane v1", Plane::None);
         let sealed2 = suite::seal(crate::suite::DEFAULT, &m2, &N, &fwd, payload).unwrap();
         fwd.extend_from_slice(&sealed2);
         let fwd = glyph::bytes_to_symbols(&fwd);
@@ -634,8 +723,8 @@ mod tests {
             // Bob recovers the file key from his stanza and re-encrypts new content, same header.
             let raw = glyph::symbols_to_bytes(syms).unwrap();
             let hl = 2 + kdf_params_len(raw[1], Some(raw[2])).unwrap();
-            let file_key = kdf_open(&raw[1..hl], Secret::Identity(&bob)).unwrap();
-            let header = raw[..hl + NONCE + 1].to_vec();
+            let file_key = plane_key(&kdf_open(&raw[1..hl], Secret::Identity(&bob)).unwrap(), b"HC640 plane v1", Plane::None);
+            let header = raw[..hl + NONCE + 2].to_vec();
             let mut fake = header.clone();
             let sealed = suite::seal(crate::suite::DEFAULT, &file_key, &N, &header, [&[0u8][..], b"pay Bob"].concat()).unwrap();
             fake.extend_from_slice(&sealed);
@@ -728,5 +817,58 @@ mod tests {
         let mut longer = syms.clone();
         longer.extend_from_slice(&syms[..7]);
         assert!(open(Secret::Key(&key), &longer).is_err());
+    }
+
+    fn plane_msg(plane: Plane, key: &[u8; 32]) -> Vec<Symbol> {
+        seal_plane(Suite::CascadeV4, plane, Secret::Key(key), &N, &S, FAST, b"zone traffic", None).unwrap()
+    }
+
+    #[test]
+    fn planes_roundtrip_and_are_reported() {
+        let key = [7u8; 32];
+        for p in Plane::ALL {
+            let o = open_plane(Secret::Key(&key), &plane_msg(p, &key), None, Some(p)).unwrap();
+            assert_eq!((o.plaintext.as_slice(), o.plane), (&b"zone traffic"[..], p));
+            // Without a demand, any plane opens and says which it was.
+            assert_eq!(open_verified(Secret::Key(&key), &plane_msg(p, &key), None).unwrap().plane, p);
+        }
+    }
+
+    #[test]
+    fn wrong_plane_is_refused() {
+        let key = [7u8; 32];
+        let red = plane_msg(Plane::Red, &key);
+        let e = open_plane(Secret::Key(&key), &red, None, Some(Plane::Blue)).unwrap_err();
+        assert!(e.contains("red plane") && e.contains("blue plane"), "{e}");
+        // An untagged message doesn't satisfy a plane demand either.
+        assert!(open_plane(Secret::Key(&key), &plane_msg(Plane::None, &key), None, Some(Plane::Red)).is_err());
+    }
+
+    #[test]
+    fn relabelling_a_plane_breaks_authentication() {
+        // Flip Red -> Blue in the header: different key and different AAD, so the tag fails.
+        let key = [7u8; 32];
+        let mut bytes = glyph::symbols_to_bytes(&plane_msg(Plane::Red, &key)).unwrap();
+        let at = 2 + NONCE + 1; // version, kdf (raw: no params), nonce, suite, then plane
+        assert_eq!(bytes[at], Plane::Red as u8);
+        bytes[at] = Plane::Blue as u8;
+        let e = open_plane(Secret::Key(&key), &glyph::bytes_to_symbols(&bytes), None, Some(Plane::Blue)).unwrap_err();
+        assert!(e.contains("authentication failed"), "{e}");
+        bytes[at] = 9; // undefined plane
+        assert!(open(Secret::Key(&key), &glyph::bytes_to_symbols(&bytes)).is_err());
+    }
+
+    #[test]
+    fn plane_keys_are_independent() {
+        let m = [9u8; 32];
+        let keys: Vec<_> = Plane::ALL.iter().map(|&p| plane_key(&m, b"HC640 plane v1", p)).collect();
+        for i in 0..keys.len() {
+            for j in i + 1..keys.len() {
+                assert_ne!(keys[i], keys[j]);
+            }
+            assert_ne!(keys[i], m);
+        }
+        assert_eq!(Plane::parse("RED").unwrap(), Plane::Red);
+        assert!(Plane::parse("orange").is_err());
     }
 }
