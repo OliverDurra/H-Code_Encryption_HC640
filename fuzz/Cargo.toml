@@ -96,3 +96,10 @@ test = false
 doc = false
 bench = false
 
+
+[[bin]]
+name = "batch"
+path = "fuzz_targets/batch.rs"
+test = false
+doc = false
+bench = false

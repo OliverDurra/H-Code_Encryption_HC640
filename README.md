@@ -61,7 +61,7 @@ and it uses XChaCha20 inside.
   proves every 4-round trail has exactly ≥ 25 active S-boxes, so single-trail attacks are out of reach
   after 4 of the 16 rounds ([docs/CRYPTANALYSIS.md](docs/CRYPTANALYSIS.md), [proof/](proof/)).
 - **Test vectors:** 2,044 Wycheproof cases plus RFC/FIPS vectors for every standard primitive.
-- **Fuzzing:** 11 libFuzzer targets over every parser of untrusted input; found and fixed two bugs.
+- **Fuzzing:** 12 libFuzzer targets over every parser of untrusted input; found and fixed two bugs.
 - **Independent implementation:** a Python version written from the specs matches Rust on all 47 HC640 vectors.
 - **Dependencies:** `cargo audit` reports no known vulnerabilities in any of the 80 crates.
 - **Constant-time:** HC640's cipher has no lookup tables, checked with a timing-leak test.
@@ -313,6 +313,43 @@ goes to stdout as each chunk verifies. That's needed for piping, but if `decrypt
 what it wrote. `decrypt` detects streams automatically. Glyph and ASCII text stay for messages: for big
 files they'd be 1.3–2.6× larger.
 
+## Batches: many small messages, one key setup
+
+```sh
+my_sensor | hc640 batch encrypt --to bob.pub --sign alice.sec > batch.txt      # one message per line
+hc640 batch decrypt --identity bob.sec --from alice.pub < batch.txt
+```
+
+A normal post-quantum message carries about 1.6 KB of key exchange and, when signed, a 3.4 KB signature.
+A batch pays both once:
+- **OPEN** sets up the key, once per batch.
+- **DATA** frames carry one message each, plus 41 bytes (a counter and the cascade's two tags).
+- **CLOSE** commits to a hash chain of every frame and carries the one signature.
+
+Frames are text lines, so they work over a pipe, a log or a chat.
+
+Measured on this machine, 100 signed post-quantum messages of 100 bytes each, ASCII:
+
+| | Bytes | Time to encrypt |
+|---|---|---|
+| 100 separate messages | 698,800 B | 498 ms (includes 100 program starts) |
+| One batch | **26,519 B (26× smaller)** | **5 ms** |
+
+When a message counts as trusted:
+- **Each message** is authenticated when it arrives. It came from someone holding the batch key, sits at its
+  own index, and can't be replayed or reordered within the batch.
+- **Authorship and completeness are proven only at CLOSE.** CLOSE proves every message arrived in order and
+  unaltered, and, if signed, who sent the whole batch. With `--from`, decrypt holds every message until that
+  signature verifies.
+- **A dropped frame** means the batch never verifies. A missing CLOSE means nothing is released under `--from`.
+- **With several recipients**, any recipient holds the batch key and could forge messages to the others.
+  The CLOSE signature catches this, so use `--sign` and `--from`.
+- **Replaying a whole batch** later can't be detected without remembering seen batch IDs. HC640 reports the
+  batch ID but doesn't keep that state.
+
+Messages are lines, so a message can't contain a newline; use a normal message or a stream for that. The batch
+format is in [FORMAT.md §10](docs/FORMAT.md).
+
 ## Color-coded planes
 
 ```sh
@@ -421,9 +458,9 @@ each message needs.
 
 ## Fuzzing
 
-Eleven libFuzzer targets in `fuzz/` cover every parser of untrusted input: message text and raw message bytes,
+Twelve libFuzzer targets in `fuzz/` cover every parser of untrusted input: message text and raw message bytes,
 glyph decoding, public and secret key files (including the protected-file parser), the XHC640-Poly1305 and
-cascade AEADs, pairing invitations and records, typed words, binary streams, and epoch-key bundles. Besides "must not crash", the targets check
+cascade AEADs, pairing invitations and records, typed words, binary streams, batch frames, and epoch-key bundles. Besides "must not crash", the targets check
 properties: seal→open round-trips, a flipped byte is always rejected, a random tag is never accepted, a failed
 open leaves the buffer untouched, and anything that parses re-serialises identically.
 

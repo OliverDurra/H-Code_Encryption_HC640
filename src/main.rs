@@ -1,3 +1,4 @@
+use hc640::batch;
 use hc640::epoch;
 use hc640::format::{self, KdfParams, KeyKind, Plane, Secret, Style, SALT};
 use hc640::pq;
@@ -5,7 +6,7 @@ use hc640::stream;
 use hc640::suite::Suite;
 use hc640::pairing;
 use hc640::trust;
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::process::exit;
 
 const USAGE: &str = "\
@@ -40,6 +41,13 @@ PAIRING (hotel key cards: a fresh spoken challenge every time, with a duress ans
   hc640 encrypt <SECRET> [--sign YOU.sec] [--style text|ascii|html]
                                         [--suite cascade-v4|hc640v4|cascade|hc640]   stdin -> stdout
   hc640 decrypt <SECRET> [--from THEM.pub] [--out FILE]         stdin -> stdout (or FILE)
+
+BATCHES (many small messages, one key setup and one signature; one message per input line):
+  hc640 batch encrypt <SECRET> [--sign YOU.sec] [--plane P] [--style ascii|text]   lines -> frames
+  hc640 batch decrypt <SECRET> [--from THEM.pub] [--plane P]                        frames -> lines
+                          Each message is authenticated on arrival. The CLOSE frame proves the batch
+                          is complete and, if signed, who sent it. With --from, messages are held
+                          until that signature verifies.
 
 COLOR-CODED PLANES (key separation per traffic zone, not extra layers of encryption):
   --plane blue|red|yellow|purple|green
@@ -322,7 +330,17 @@ fn secret(src: &Src) -> Secret<'_> {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // `hc640 batch encrypt ...` -> internal command "batch-encrypt".
+    if args.first().map(String::as_str) == Some("batch") {
+        match args.get(1).map(String::as_str) {
+            Some(s @ ("encrypt" | "decrypt")) => {
+                let c = format!("batch-{s}");
+                args.splice(0..2, [c]);
+            }
+            _ => die("usage: hc640 batch encrypt|decrypt <SECRET> ..."),
+        }
+    }
     let cmd = args.first().map(String::as_str).unwrap_or_else(|| {
         eprint!("{USAGE}");
         exit(2)
@@ -346,6 +364,7 @@ fn main() {
     let mut signer: Option<pq::SecretKey> = None;
     let mut from: Option<pq::PublicKey> = None;
     let mut style = Style::Text;
+    let mut style_set = false;
     let mut binary = false;
     let mut out_path: Option<String> = None;
     let mut suite = hc640::suite::DEFAULT;
@@ -429,6 +448,7 @@ fn main() {
                 None
             }
             "--style" => {
+                style_set = true;
                 style = match val().as_str() {
                     "binary" => {
                         binary = true;
@@ -809,7 +829,7 @@ fn main() {
                 writeln!(out, "{}", hc640::words::word_line(&g)).unwrap();
             }
         }
-        "encrypt" => {
+        "encrypt" | "batch-encrypt" => {
             let src = resolve(src, true);
             if let Src::Identity(_) = &src {
                 die("encrypt with --to THEIR.pub; --identity is for decrypting");
@@ -849,7 +869,27 @@ fn main() {
             if signer.as_ref().is_some_and(|k| !k.can_sign()) {
                 die("that secret key file is an old format without signing keys; run pq-keygen again");
             }
-            if binary {
+            if cmd == "batch-encrypt" {
+                if binary || matches!(style, Style::Html) {
+                    die("batch frames are text lines: use --style ascii (default) or --style text");
+                }
+                let ascii = !style_set || matches!(style, Style::Ascii);
+                let (mut w, open) = batch::Writer::open(secret(&src), &salt, KdfParams::default(), suite, plane.unwrap_or(Plane::None), signer.as_ref())
+                    .unwrap_or_else(|e| die(&e));
+                let mut o = std::io::BufWriter::new(&mut out);
+                writeln!(o, "{}", batch::render_frame(&open, ascii)).unwrap();
+                let mut n = 0u64;
+                for line in std::io::stdin().lock().lines() {
+                    let line = line.unwrap_or_else(|e| die(&e.to_string()));
+                    let f = w.seal(line.as_bytes()).unwrap_or_else(|e| die(&e));
+                    writeln!(o, "{}", batch::render_frame(&f, ascii)).unwrap();
+                    o.flush().unwrap(); // one frame per message, out as soon as it is sealed
+                    n += 1;
+                }
+                writeln!(o, "{}", batch::render_frame(&w.close().unwrap_or_else(|e| die(&e)), ascii)).unwrap();
+                o.flush().unwrap();
+                eprintln!("hc640: batch of {n} message(s), one key setup{}", if signer.is_some() { " and one signature" } else { "" });
+            } else if binary {
                 let stdin = std::io::stdin().lock();
                 let w = std::io::BufWriter::with_capacity(1 << 20, &mut out);
                 stream::encrypt(secret(&src), &salt, KdfParams::default(), suite, plane.unwrap_or(Plane::None), stream::DEFAULT_CHUNK_LOG2, signer.as_ref(), stdin, w)
@@ -860,6 +900,70 @@ fn main() {
                 let syms = format::seal_plane(suite, plane.unwrap_or(Plane::None), secret(&src), &random(), &salt, KdfParams::default(), &input, signer.as_ref())
                     .unwrap_or_else(|e| die(&e));
                 out.write_all(format::render(&syms, style).as_bytes()).unwrap();
+            }
+        }
+        "batch-decrypt" => {
+            if signer.is_some() {
+                die("--sign is for encrypting; to check the sender, use --from THEM.pub");
+            }
+            let src = resolve(src, false);
+            if matches!(src, Src::Recipient(_) | Src::Recipients(_) | Src::EpochRecipient(_)) {
+                die("decrypt with --identity YOUR.sec; --to is for encrypting");
+            }
+            let held = held_epochs(&src, keep_days);
+            // With --from, nothing is released until the signed CLOSE verifies.
+            let hold = from.is_some();
+            let mut o = std::io::BufWriter::new(&mut out);
+            let mut reader: Option<batch::Reader> = None;
+            let mut pending: Vec<Vec<u8>> = Vec::new();
+            let mut got = 0u64;
+            for line in std::io::stdin().lock().lines() {
+                let line = line.unwrap_or_else(|e| die(&e.to_string()));
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let f = batch::parse_frame(&line).unwrap_or_else(|e| die(&e));
+                if f.first() == Some(&b'O') {
+                    if reader.is_some() {
+                        die(&format!("a new batch started before the previous one closed ({got} message(s) unverified)"));
+                    }
+                    let r = batch::Reader::open(&f, keyring_secret(&src, &held), plane, from.as_ref()).unwrap_or_else(|e| die(&e));
+                    if r.plane != Plane::None {
+                        eprintln!("hc640: plane: {}", r.plane.name());
+                    }
+                    reader = Some(r);
+                    got = 0;
+                    continue;
+                }
+                let r = reader.as_mut().unwrap_or_else(|| die("batch frame before its OPEN frame"));
+                match r.read(&f, from.as_ref()).unwrap_or_else(|e| die(&e)) {
+                    batch::Event::Message { data, .. } => {
+                        got += 1;
+                        if hold {
+                            pending.push(data);
+                        } else {
+                            o.write_all(&data).unwrap();
+                            o.write_all(b"\n").unwrap();
+                            o.flush().unwrap();
+                        }
+                    }
+                    batch::Event::Closed { count, signer: fp, verified } => {
+                        for m in pending.drain(..) {
+                            o.write_all(&m).unwrap();
+                            o.write_all(b"\n").unwrap();
+                        }
+                        o.flush().unwrap();
+                        match (fp, verified) {
+                            (Some(fp), true) => eprintln!("hc640: batch complete: {count} message(s), good signature from {}{}", pq::fingerprint_glyphs(&fp), trust_note(&fp)),
+                            (Some(fp), false) => eprintln!("hc640: batch complete: {count} message(s), signed by {} but NOT verified (pass --from THEM.pub)", pq::fingerprint_glyphs(&fp)),
+                            (None, _) => eprintln!("hc640: batch complete: {count} message(s), unsigned"),
+                        }
+                        reader = None;
+                    }
+                }
+            }
+            if reader.is_some() {
+                die(&format!("batch NOT closed (CLOSE frame missing): {got} message(s) {}", if hold { "withheld" } else { "were output but are unverified; treat them as untrusted" }));
             }
         }
         "decrypt" => {

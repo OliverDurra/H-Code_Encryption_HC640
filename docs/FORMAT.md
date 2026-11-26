@@ -179,3 +179,35 @@ record file: "N:" base64url(nonce || suite_seal(2, storage_key("HC640 pair store
 
 Plain text, one key per line: `<fingerprint hex> <label>` (verified in person), or
 `<fingerprint hex> !COMPROMISED <label>` (duress received). The compromise flag wins.
+
+## 10. Batch (many messages, one key setup), version 1
+
+One frame per text line: `"HC640BA:"` + Base64url, or `"HC640B:"` + glyphs (§3.5 encoding).
+
+```
+OPEN    = 'O' || 0x01 || kdf || kdf params || batch_id (16) || suite (1) || plane (1) || signed (1)
+H       = SHA-256(OPEN)
+k       = HMAC(master, "HC640 batch v1" || plane || H)
+DATA_i  = 'D' || u64(i) || suite_seal(suite, k, nonce = batch_id || u64(i), A = H || 'D' || u64(i), msg_i)
+E_0     = SHA-256("HC640 batch chain v1" || OPEN);  E_{i+1} = SHA-256(E_i || DATA_i)
+CLOSE   = 'C' || u64(n) || suite_seal(suite, k, nonce = batch_id || u64(n), A = H || 'C' || u64(n),
+          E_n || [signature block over "HC640 batch close v1" || OPEN || u64(n) || E_n])
+```
+
+`kdf` and its params are exactly as in §3.1, so key setup (Argon2id, or the hybrid KEM) runs once
+per batch. OPEN is not authenticated on its own: any change to it changes `k`, and no later frame
+opens.
+
+Readers must:
+- reject a DATA or CLOSE frame whose index is below the next expected one (replay or reordering);
+- open every frame before acting on it;
+- count a skipped index as missing; a batch with missing frames never verifies;
+- reject any frame after CLOSE.
+
+CLOSE verifies only if:
+- its `n` equals the number of frames received;
+- nothing is missing;
+- `E_n` matches the reader's own chain;
+- if signed, the signature verifies.
+
+Replay of a whole batch across sessions needs reader state, for example remembering seen `batch_id`s.

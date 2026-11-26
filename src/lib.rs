@@ -3,6 +3,7 @@
 //! EXPERIMENTAL. Home-grown cipher; not reviewed. Do not protect real data with it.
 
 pub mod aead;
+pub mod batch;
 pub mod cipher;
 pub mod epoch;
 pub mod format;

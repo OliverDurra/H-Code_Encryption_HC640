@@ -62,5 +62,16 @@ fn main() {
     let eb = hc640::epoch::verify(&bundle, 1_000_000).unwrap();
     let em = format::seal(Secret::EpochRecipient(&eb), &n, &s, fast, b"fs").unwrap();
     put("message_bytes", "epoch", &glyph::symbols_to_bytes(&em).unwrap());
+    {
+        let (mut w, open) = hc640::batch::Writer::open(Secret::Key(&key), &s, fast, suite::Suite::CascadeV4, hc640::format::Plane::None, Some(&alice)).unwrap();
+        let mut frames = vec![open, w.seal(b"one").unwrap(), w.seal(b"two").unwrap()];
+        frames.push(w.close().unwrap());
+        let mut seed = Vec::new();
+        for f in &frames {
+            seed.extend_from_slice(&(f.len() as u16).to_be_bytes());
+            seed.extend_from_slice(f);
+        }
+        put("batch", "signed", &seed);
+    }
     eprintln!("corpus written to fuzz/corpus/");
 }

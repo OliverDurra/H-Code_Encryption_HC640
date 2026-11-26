@@ -32,7 +32,7 @@ and protections most tools leave out.
 ## Evidence
 
 - 2,044 Wycheproof attack vectors plus RFC/FIPS vectors for every standard primitive.
-- 11 fuzz targets over every input parser (two bugs found and fixed).
+- 12 fuzz targets over every input parser (two bugs found and fixed).
 - A constant-time cipher implementation, checked with a timing-leak test.
 - An open cryptanalysis log and reproducible proofs ([CRYPTANALYSIS.md](CRYPTANALYSIS.md), [../proof/](../proof/)).
 
