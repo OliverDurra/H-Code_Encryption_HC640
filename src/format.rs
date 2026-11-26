@@ -216,7 +216,7 @@ fn open_multi(params: &[u8], keys: &[&pq::SecretKey]) -> Result<[u8; KEY], Strin
     let need = kdf_params_len(KDF_MULTI, Some(count)).ok_or("bad recipient count")?;
     let p = params.get(..need).ok_or("message too short")?;
     let file_id: [u8; 16] = p[1..17].try_into().unwrap();
-    for (i, st) in p[17..].chunks_exact(STANZA_LEN).enumerate() {
+    for (i, st) in p[17..].as_chunks::<STANZA_LEN>().0.iter().enumerate() {
         for sk in keys {
             let Ok(secret_i) = pq::decapsulate(sk, &st[..pq::HEADER_LEN]) else { continue };
             let wrap = multi_wrap_key(&secret_i, &file_id, count, i as u8);

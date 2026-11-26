@@ -409,8 +409,8 @@ fn have_avx2() -> bool {
 fn to_planes_wide<const N: usize>(blocks: &[[u8; 16]]) -> [W<N>; 8] {
     debug_assert_eq!(blocks.len(), 4 * N);
     let mut out = [W([0u64; N]); 8];
-    for (g, chunk) in blocks.chunks_exact(BATCH).enumerate() {
-        let p = to_planes(chunk.try_into().unwrap());
+    for (g, chunk) in blocks.as_chunks::<BATCH>().0.iter().enumerate() {
+        let p = to_planes(chunk);
         for j in 0..8 {
             out[j].0[2 * g] = p[j] as u64;
             out[j].0[2 * g + 1] = (p[j] >> 64) as u64;
@@ -420,9 +420,9 @@ fn to_planes_wide<const N: usize>(blocks: &[[u8; 16]]) -> [W<N>; 8] {
 }
 
 fn from_planes_wide<const N: usize>(p: &[W<N>; 8], blocks: &mut [[u8; 16]]) {
-    for (g, chunk) in blocks.chunks_exact_mut(BATCH).enumerate() {
+    for (g, chunk) in blocks.as_chunks_mut::<BATCH>().0.iter_mut().enumerate() {
         let q: Planes = core::array::from_fn(|j| p[j].0[2 * g] as u128 | (p[j].0[2 * g + 1] as u128) << 64);
-        from_planes(&q, chunk.try_into().unwrap());
+        from_planes(&q, chunk);
     }
 }
 
@@ -691,8 +691,8 @@ mod tests {
                 })
             });
             let mut expect = blocks;
-            for chunk in expect.chunks_exact_mut(8) {
-                c.encrypt_blocks(chunk.try_into().unwrap());
+            for chunk in expect.as_chunks_mut::<8>().0 {
+                c.encrypt_blocks(chunk);
             }
             let mut wide = blocks;
             c.encrypt_blocks32(&mut wide);

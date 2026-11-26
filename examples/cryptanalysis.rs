@@ -393,13 +393,13 @@ fn keystream_report() {
     let e = n / 256.0;
     let chi1: f64 = freq.iter().map(|&f| (f as f64 - e).powi(2) / e).sum();
     let mut pairs = vec![0u64; 65536];
-    data.chunks_exact(2).for_each(|p| pairs[(p[0] as usize) << 8 | p[1] as usize] += 1);
+    data.as_chunks::<2>().0.iter().for_each(|p| pairs[(p[0] as usize) << 8 | p[1] as usize] += 1);
     let e2 = (n / 2.0) / 65536.0;
     let chi2: f64 = pairs.iter().map(|&f| (f as f64 - e2).powi(2) / e2).sum();
     // Same byte position across consecutive blocks (counter structure leak?)
     let mut same = 0u64;
-    for w in data.chunks_exact(16).collect::<Vec<_>>().windows(2) {
-        same += w[0].iter().zip(w[1]).filter(|(a, b)| a == b).count() as u64;
+    for w in data.as_chunks::<16>().0.windows(2) {
+        same += w[0].iter().zip(&w[1]).filter(|(a, b)| a == b).count() as u64;
     }
     let trials = (data.len() / 16 - 1) as f64 * 16.0;
     let z_same = (same as f64 - trials / 256.0) / (trials / 256.0 * (255.0 / 256.0)).sqrt();

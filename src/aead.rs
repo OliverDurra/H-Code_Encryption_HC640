@@ -33,7 +33,7 @@ const MAX_BLOCKS: u64 = 1 << 56;
 /// HHC640: derive a per-nonce 256-bit subkey from the first 15 nonce bytes.
 fn subkey(c: &Hc640, nonce: &[u8; NONCE_LEN]) -> [u8; KEY_LEN] {
     let mut out = [0u8; KEY_LEN];
-    for (i, half) in out.chunks_exact_mut(BLOCK).enumerate() {
+    for (i, half) in out.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
         let mut b = [0u8; BLOCK];
         b[..SUBKEY_NONCE].copy_from_slice(&nonce[..SUBKEY_NONCE]);
         b[BLOCK - 1] = i as u8 + 1;

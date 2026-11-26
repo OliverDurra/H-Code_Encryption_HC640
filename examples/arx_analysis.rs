@@ -176,7 +176,7 @@ fn main() {
     let e = n / 256.0;
     let chi: f64 = freq.iter().map(|&f| (f as f64 - e).powi(2) / e).sum();
     let mut pairs = vec![0u64; 65536];
-    data.chunks_exact(2).for_each(|p| pairs[(p[0] as usize) << 8 | p[1] as usize] += 1);
+    data.as_chunks::<2>().0.iter().for_each(|p| pairs[(p[0] as usize) << 8 | p[1] as usize] += 1);
     let e2 = (n / 2.0) / 65536.0;
     let chi2: f64 = pairs.iter().map(|&f| (f as f64 - e2).powi(2) / e2).sum();
     println!("monobit z {:+.2} (|z| < 4 ok) | byte chi2 {chi:.0} (ok 180..340) | pair chi2 {chi2:.0} (ok 64100..67000)", (ones as f64 - n * 4.0) / (n * 2.0).sqrt());
