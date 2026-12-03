@@ -1,0 +1,4 @@
+differential 2 rounds: K=  8 SAT (2.6s)   -> minimum = 8 (relaxed). Active pattern per round: .x.x...x..x....x ...........x.xx.
+differential 3 rounds: K=  9 UNSAT (38.6s) -> PROVEN >= 10 active S-boxes
+differential 3 rounds: K= 10 UNSAT (31.8s) -> PROVEN >= 11 active S-boxes
+differential 3 rounds: K= 11 UNSAT (92.6s) -> PROVEN >= 12 active S-boxes
