@@ -287,6 +287,24 @@ signature any one of them can rewrite the message and the others will accept it.
 forgery, and shows that requiring the sender's signature (`--from alice.pub`) stops it. HC640 warns when
 you encrypt to several people without `--sign`. Age and DataLock have the same property.
 
+## Archive keys (FrodoKEM)
+
+```sh
+hc640 pq-keygen vault --archive      # vault.pub (~50 KB) + vault.sec
+hc640 encrypt --to vault.pub < records.tar > records.hc
+```
+
+An archive key adds **FrodoKEM-1344** as a third key exchange next to ML-KEM-1024 and X25519. Messages
+and streams to it are readable only if *all three* break. FrodoKEM is plain LWE: it has none of the
+ring/module structure ML-KEM uses for speed, which is exactly what new lattice research (2026) targets,
+so it is the hedge for data that must stay secret for decades. Germany's BSI and the Dutch NLNCSA
+recommend it; NIST did not standardise it (NIST's backup KEM is HQC), and CNSA 2.0 does not allow it.
+
+Cost: +21.7 KB per message, a ~50 KB public key, ~15 ms more to decrypt. Not for chat: for archives,
+backups and records. An archive key can't be mixed with other recipients in one message (HC640 refuses
+rather than silently dropping FrodoKEM). The implementation (`frodo-kem-rs`, pinned) is checked against
+the FrodoKEM authors' official known-answer vectors.
+
 ## Large files (streaming)
 
 ```sh

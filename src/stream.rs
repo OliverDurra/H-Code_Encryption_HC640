@@ -409,6 +409,17 @@ mod tests {
     }
 
     #[test]
+    fn stream_to_archive_key() {
+        let sk = pq::SecretKey::generate_archive();
+        let data = vec![9u8; 5000];
+        let mut s = Vec::new();
+        encrypt(Secret::Recipient(&sk.public()), &S, KdfParams::default(), Suite::CascadeV4, Plane::None, SMALL, None, &data[..], &mut s).unwrap();
+        let mut out = Vec::new();
+        decrypt(Secret::Identity(&sk), None, None, &s[..], &mut out).unwrap();
+        assert_eq!(out, data);
+    }
+
+    #[test]
     fn stream_planes() {
         let data = vec![5u8; 3000];
         let mut s = Vec::new();

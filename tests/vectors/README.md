@@ -18,6 +18,8 @@ the `main` branch on 2026-11-25.
 | `mldsa_65_sign_seed_test.json` | upstream | `e26b2bb9ab8d45ed570ba6828c7e40b6fa3e1545bb8bc2c449c77531760133e0` | `mldsa65_deterministic_sign_from_seed_wycheproof` |
 | `mldsa_65_verify_test.json` | upstream | `1ca235f61928421a173a171780beb00264ae9155dc33c52a11e1766cc7979034` | `mldsa65_verify_wycheproof` |
 | `hmac_sha256_test.json` | upstream | `2d201cfa61d1bf95e6f5d07d96634b4a348b31e8eaa277ad7c8d09677b7a743f` | `hmac_sha256_wycheproof` |
+| `frodokem1344shake_kat.txt` | first 4 entries of `FrodoKEM/KAT/PQCkemKAT_43088_shake.rsp`, github.com/microsoft/PQCrypto-LWEKE (pk/sk/ct as SHA-256, ss in full) | `7f1a248561b2eb95c1f7cecd936d989f0431de55e83e266974f59a5866fe54ad` | `frodokem1344shake_official_kat` (NIST AES-256 CTR_DRBG regenerates the randomness) |
+
 
 ## Inline vectors (in `kat.rs`)
 

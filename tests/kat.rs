@@ -530,3 +530,80 @@ fn mldsa65_verify_wycheproof() {
     assert_eq!((valid, invalid), VALID_INVALID_MLDSA_VERIFY);
 }
 const VALID_INVALID_MLDSA_VERIFY: (u32, u32) = (79, 131);
+
+// ---------------------------------------------------------------- FrodoKEM-1344-SHAKE
+
+/// NIST's AES-256 CTR_DRBG (no derivation function), as used by the official KAT generator, so
+/// the published seeds reproduce the exact keys and ciphertexts.
+struct NistDrbg {
+    key: [u8; 32],
+    v: [u8; 16],
+}
+
+impl NistDrbg {
+    fn new(seed: &[u8]) -> Self {
+        let mut d = NistDrbg { key: [0; 32], v: [0; 16] };
+        d.update(Some(seed.try_into().unwrap()));
+        d
+    }
+
+    fn block(&mut self) -> [u8; 16] {
+        use aes::cipher::{BlockEncrypt, KeyInit};
+        for b in self.v.iter_mut().rev() {
+            *b = b.wrapping_add(1);
+            if *b != 0 {
+                break;
+            }
+        }
+        let mut blk = aes::cipher::generic_array::GenericArray::from(self.v);
+        aes::Aes256::new(&self.key.into()).encrypt_block(&mut blk);
+        blk.into()
+    }
+
+    fn update(&mut self, provided: Option<&[u8; 48]>) {
+        let mut t = [0u8; 48];
+        for c in t.chunks_mut(16) {
+            c.copy_from_slice(&self.block());
+        }
+        if let Some(p) = provided {
+            t.iter_mut().zip(p).for_each(|(a, b)| *a ^= b);
+        }
+        self.key.copy_from_slice(&t[..32]);
+        self.v.copy_from_slice(&t[32..]);
+    }
+
+    fn bytes(&mut self, n: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(n + 16);
+        while out.len() < n {
+            out.extend_from_slice(&self.block());
+        }
+        out.truncate(n);
+        self.update(None);
+        out
+    }
+}
+
+/// HC640's archive KEM against the FrodoKEM authors' official known-answer vectors.
+#[test]
+fn frodokem1344shake_official_kat() {
+    use frodo_kem_rs::{Algorithm, Ciphertext};
+    let alg = Algorithm::FrodoKem1344Shake;
+    let p = alg.params();
+    let text = fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/frodokem1344shake_kat.txt")).unwrap();
+    let mut n = 0;
+    for entry in text.split("\n\n").filter(|e| e.contains("seed = ")) {
+        let field = |k: &str| entry.lines().find_map(|l| l.strip_prefix(&format!("{k} = "))).unwrap().to_lowercase();
+        let mut drbg = NistDrbg::new(&h(&field("seed")));
+        let (ek, dk) = alg.generate_keypair_from_seed(drbg.bytes(p.key_seed_length)).unwrap();
+        assert_eq!(hex::encode(Sha256::digest(ek.value())), field("pk_sha256"), "pk, {entry}");
+        assert_eq!(hex::encode(Sha256::digest(dk.value())), field("sk_sha256"), "sk, {entry}");
+        let r = drbg.bytes(p.message_length + p.salt_length);
+        let (ct, ss) = alg.encapsulate(&ek, &r[..p.message_length], &r[p.message_length..]).unwrap();
+        assert_eq!(hex::encode(Sha256::digest(ct.value())), field("ct_sha256"), "ct, {entry}");
+        assert_eq!(hex::encode(ss.value()), field("ss"), "ss, {entry}");
+        let back = alg.decapsulate_shared_secret(&dk, &Ciphertext::from_bytes(alg, ct.value()).unwrap()).unwrap();
+        assert_eq!(back.value(), ss.value());
+        n += 1;
+    }
+    assert_eq!(n, 4);
+}

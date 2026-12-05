@@ -17,6 +17,17 @@
 //!
 //! Wire header (after version || kdf=2):  eph_x25519_pub (32) || mlkem_ciphertext (1568)
 //!
+//! Archive keys add a third, independent component: FrodoKEM-1344-SHAKE (plain LWE, no ring or
+//! module structure, NIST category 5). Messages to an archive key carry all three ciphertexts and
+//!
+//!   master = HMAC-SHA256("HC640 archive hybrid v1", ss_mlkem || ss_frodo || ss_x25519 || mlkem_ct
+//!                        || frodo_ct || eph_x25519_pub || recipient_x25519_pub)
+//!
+//! so the key survives unless ML-KEM, FrodoKEM AND X25519 all fail. FrodoKEM is the hedge against
+//! attacks on the algebraic structure ML-KEM relies on (Module-LWE); it costs ~21.6 KB per message
+//! and ~21.5 KB of public key, which is why it is opt-in, for long-lived stored data.
+//! Archive wire header: eph_x25519_pub (32) || mlkem_ciphertext (1568) || frodo_ciphertext (21696)
+//!
 //! Signatures: hybrid ML-DSA-65 (NIST FIPS 204) + Ed25519. Both must verify.
 //! Signature block: signer fingerprint (32) || ed25519 sig (64) || ml-dsa-65 sig (3309)
 //! Fingerprint = SHA-256("HC640 fingerprint v2" || x25519_pub || mlkem_ek || ed25519_pub || mldsa_pub)
@@ -24,6 +35,7 @@
 //! keys, so the encryption half of a .pub could be swapped without changing the fingerprint.)
 
 use ed25519_dalek::Signer as _;
+use frodo_kem_rs::{Algorithm as Frodo, Ciphertext as FrodoCt, DecryptionKey as FrodoDk, EncryptionKey as FrodoEk};
 use hmac::{Hmac, Mac};
 use ml_dsa::{Keypair as _, MlDsa65};
 use ml_kem::kem::{Decapsulate, Encapsulate, FromSeed, KeyExport, TryKeyInit};
@@ -37,6 +49,15 @@ pub const SEED_LEN: usize = 64;
 pub const EK_LEN: usize = 1568;
 pub const CT_LEN: usize = 1568;
 pub const HEADER_LEN: usize = X_LEN + CT_LEN;
+
+/// FrodoKEM-1344 with SHAKE128 matrix generation (no AES dependency, same speed everywhere).
+const FRODO: Frodo = Frodo::FrodoKem1344Shake;
+/// Seed from which the FrodoKEM key pair is regenerated (s || seedSE || z), stored instead of the
+/// 43 KB expanded secret key.
+pub const FRODO_SEED_LEN: usize = 112;
+pub const FRODO_PK_LEN: usize = 21520;
+pub const FRODO_CT_LEN: usize = 21696;
+pub const ARCHIVE_HEADER_LEN: usize = HEADER_LEN + FRODO_CT_LEN;
 
 pub const ED_PUB_LEN: usize = 32;
 pub const ED_SIG_LEN: usize = 64;
@@ -52,6 +73,9 @@ const DSA_CTX: &[u8] = b"HC640 v4 signature";
 // (v1/v2 used ML-KEM-768; those keys are not compatible and are rejected with a clear message.)
 const PUB_PREFIX: &str = "HC640-PUBLIC-3:";
 const SEC_PREFIX: &str = "HC640-SECRET-3:"; // unprotected (plain hex)
+/// Archive keys: the same fields followed by the FrodoKEM public key / seed.
+const PUB_PREFIX_ARCHIVE: &str = "HC640-PUBLIC-A1:";
+const SEC_PREFIX_ARCHIVE: &str = "HC640-SECRET-A1:";
 /// Passphrase-protected secret key file:
 ///   "HC640-SECRET-5:" base64url( m_cost (u32 BE) || t_cost (u32 BE) || lanes (1) || salt (16)
 ///                                || nonce (24) || suite (1) || cascade-sealed secret (160 + 32) )
@@ -59,6 +83,7 @@ const SEC_PREFIX: &str = "HC640-SECRET-3:"; // unprotected (plain hex)
 const SEC_PREFIX_PROTECTED: &str = "HC640-SECRET-5:"; // v5: sealed with HC640 cipher v3
 const SEC_PREFIX_PROTECTED_V4: &str = "HC640-SECRET-4:";
 const SECRET_LEN: usize = X_LEN + SEED_LEN + 64;
+const ARCHIVE_SECRET_LEN: usize = SECRET_LEN + FRODO_SEED_LEN;
 /// Minimum Argon2id cost accepted in a protected key file (OWASP minimum: 19 MiB, 2 passes).
 const MIN_KEYFILE_M_KIB: u32 = 19 * 1024;
 const MIN_KEYFILE_T: u32 = 2;
@@ -76,6 +101,8 @@ pub struct PublicKey {
     x: [u8; X_LEN],
     ek: Vec<u8>,
     verify: Option<VerifyKeys>,
+    /// FrodoKEM-1344 public key, for archive keys only.
+    frodo: Option<Vec<u8>>,
 }
 
 pub struct SecretKey {
@@ -83,6 +110,8 @@ pub struct SecretKey {
     seed: [u8; SEED_LEN],
     /// (ed25519 seed, ml-dsa seed)
     sign: Option<([u8; 32], [u8; 32])>,
+    /// FrodoKEM key-generation seed, for archive keys only.
+    frodo: Option<[u8; FRODO_SEED_LEN]>,
 }
 
 impl std::fmt::Debug for SecretKey {
@@ -99,6 +128,9 @@ impl Drop for SecretKey {
         if let Some((a, b)) = &mut self.sign {
             a.zeroize();
             b.zeroize();
+        }
+        if let Some(f) = &mut self.frodo {
+            f.zeroize();
         }
     }
 }
@@ -123,7 +155,7 @@ pub fn parse_protected(text: &str) -> Result<ProtectedParts, String> {
     }
     let body = text.trim().strip_prefix(SEC_PREFIX_PROTECTED).ok_or("not a protected HC640 secret key")?;
     let b = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body).map_err(|_| "corrupt key file")?;
-    if b.len() != PROTECTED_HEAD + SECRET_LEN + 32 {
+    if b.len() != PROTECTED_HEAD + SECRET_LEN + 32 && b.len() != PROTECTED_HEAD + ARCHIVE_SECRET_LEN + 32 {
         return Err("corrupt key file (wrong length)".into());
     }
     let kdf = crate::format::KdfParams {
@@ -165,13 +197,23 @@ pub fn fingerprint_glyphs(fp: &[u8; FP_LEN]) -> String {
     format!("{}  ({})", crate::words::glyph_line(&g), crate::words::word_line(&g))
 }
 
-fn fingerprint(x: &[u8], ek: &[u8], ed: &[u8], dsa: &[u8]) -> [u8; FP_LEN] {
+fn fingerprint(x: &[u8], ek: &[u8], ed: &[u8], dsa: &[u8], frodo: Option<&[u8]>) -> [u8; FP_LEN] {
     let mut h = Sha256::new();
-    h.update(b"HC640 fingerprint v2");
+    match frodo {
+        None => h.update(b"HC640 fingerprint v2"),
+        Some(_) => h.update(b"HC640 fingerprint archive v1"),
+    }
     for part in [x, ek, ed, dsa] {
         h.update(part);
     }
+    if let Some(f) = frodo {
+        h.update(f);
+    }
     h.finalize().into()
+}
+
+fn frodo_keypair(seed: &[u8; FRODO_SEED_LEN]) -> (FrodoEk, FrodoDk) {
+    FRODO.generate_keypair_from_seed(seed).expect("FRODO_SEED_LEN matches the algorithm")
 }
 
 fn random<const N: usize>() -> [u8; N] {
@@ -196,7 +238,16 @@ fn unhex(s: &str) -> Result<Vec<u8>, String> {
 
 impl SecretKey {
     pub fn generate() -> Self {
-        SecretKey { x: random(), seed: random(), sign: Some((random(), random())) }
+        SecretKey { x: random(), seed: random(), sign: Some((random(), random())), frodo: None }
+    }
+
+    /// A new archive identity: as `generate`, plus a FrodoKEM-1344 key.
+    pub fn generate_archive() -> Self {
+        SecretKey { frodo: Some(random()), ..Self::generate() }
+    }
+
+    pub fn is_archive(&self) -> bool {
+        self.frodo.is_some()
     }
 
     pub fn public(&self) -> PublicKey {
@@ -205,12 +256,13 @@ impl SecretKey {
             ed: ed25519_dalek::SigningKey::from_bytes(&ed).verifying_key().to_bytes(),
             dsa: ml_dsa::SigningKey::<MlDsa65>::from_seed(&dsa.into()).verifying_key().encode().to_vec(),
         });
-        PublicKey { x: x25519(self.x, X25519_BASEPOINT_BYTES), ek: ek.to_bytes().to_vec(), verify }
+        let frodo = self.frodo.as_ref().map(|f| frodo_keypair(f).0.value().to_vec());
+        PublicKey { x: x25519(self.x, X25519_BASEPOINT_BYTES), ek: ek.to_bytes().to_vec(), verify, frodo }
     }
 
     /// A new encryption-only key pair (no signing keys): used for short-lived epoch keys.
     pub fn generate_encryption_only() -> Self {
-        SecretKey { x: random(), seed: random(), sign: None }
+        SecretKey { x: random(), seed: random(), sign: None, frodo: None }
     }
 
     /// The encryption half of the secret: x25519 scalar || ML-KEM seed (96 bytes).
@@ -222,13 +274,13 @@ impl SecretKey {
         if b.len() != X_LEN + SEED_LEN {
             return Err("encryption secret has wrong length".into());
         }
-        Ok(SecretKey { x: b[..X_LEN].try_into().unwrap(), seed: b[X_LEN..].try_into().unwrap(), sign: None })
+        Ok(SecretKey { x: b[..X_LEN].try_into().unwrap(), seed: b[X_LEN..].try_into().unwrap(), sign: None, frodo: None })
     }
 
     /// The encryption-only public half (x25519 || ML-KEM), without signing keys.
     pub fn enc_public(&self) -> PublicKey {
         let (_, ek) = MlKem1024::from_seed(&self.seed.into());
-        PublicKey { x: x25519(self.x, X25519_BASEPOINT_BYTES), ek: ek.to_bytes().to_vec(), verify: None }
+        PublicKey { x: x25519(self.x, X25519_BASEPOINT_BYTES), ek: ek.to_bytes().to_vec(), verify: None, frodo: None }
     }
 
     /// A key for sealing local data (e.g. pairing records) that only this identity can open.
@@ -262,21 +314,25 @@ impl SecretKey {
 
     fn secret_bytes(&self) -> Vec<u8> {
         let (ed, dsa) = self.sign.expect("new keys always have signing keys");
-        [self.x.as_slice(), &self.seed, &ed, &dsa].concat()
+        let frodo: &[u8] = self.frodo.as_ref().map_or(&[], |f| f.as_slice());
+        [self.x.as_slice(), &self.seed, &ed, &dsa, frodo].concat()
     }
 
+    /// `b` is SECRET_LEN (normal) or ARCHIVE_SECRET_LEN (archive) bytes; callers check.
     fn from_secret_bytes(b: &[u8]) -> Self {
         SecretKey {
             x: b[..X_LEN].try_into().unwrap(),
             seed: b[X_LEN..96].try_into().unwrap(),
             sign: Some((b[96..128].try_into().unwrap(), b[128..160].try_into().unwrap())),
+            frodo: (b.len() == ARCHIVE_SECRET_LEN).then(|| b[SECRET_LEN..].try_into().unwrap()),
         }
     }
 
     /// Unprotected form (plain hex). Prefer `to_protected_text`.
     pub fn to_text(&self) -> String {
         let mut b = self.secret_bytes();
-        let t = format!("{SEC_PREFIX}{}\n", hex(&b));
+        let prefix = if self.is_archive() { SEC_PREFIX_ARCHIVE } else { SEC_PREFIX };
+        let t = format!("{prefix}{}\n", hex(&b));
         b.zeroize();
         t
     }
@@ -330,8 +386,12 @@ impl SecretKey {
         if s.starts_with(SEC_PREFIX_PROTECTED) {
             return Err("this key file is passphrase-protected".into());
         }
-        let mut b = unhex(s.strip_prefix(SEC_PREFIX).ok_or("not an HC640 secret key")?)?;
-        if b.len() != SECRET_LEN {
+        let (body, len) = match s.strip_prefix(SEC_PREFIX_ARCHIVE) {
+            Some(body) => (body, ARCHIVE_SECRET_LEN),
+            None => (s.strip_prefix(SEC_PREFIX).ok_or("not an HC640 secret key")?, SECRET_LEN),
+        };
+        let mut b = unhex(body)?;
+        if b.len() != len {
             return Err("secret key has wrong length".into());
         }
         let sk = Self::from_secret_bytes(&b);
@@ -343,7 +403,12 @@ impl SecretKey {
 impl PublicKey {
     /// Fingerprint of the signing keys (None for old v1 keys that can't sign).
     pub fn fingerprint(&self) -> Option<[u8; FP_LEN]> {
-        self.verify.as_ref().map(|v| fingerprint(&self.x, &self.ek, &v.ed, &v.dsa))
+        self.verify.as_ref().map(|v| fingerprint(&self.x, &self.ek, &v.ed, &v.dsa, self.frodo.as_deref()))
+    }
+
+    /// True if this is an archive key (messages to it also use FrodoKEM-1344).
+    pub fn is_archive(&self) -> bool {
+        self.frodo.is_some()
     }
 
     /// Checks a signature block. Both Ed25519 and ML-DSA-65 must verify.
@@ -375,8 +440,8 @@ impl PublicKey {
     }
 
     pub fn to_text(&self) -> String {
-        let v = self.verify.as_ref().expect("new keys always have signing keys");
-        format!("{PUB_PREFIX}{}{}{}{}\n", hex(&self.x), hex(&self.ek), hex(&v.ed), hex(&v.dsa))
+        let prefix = if self.is_archive() { PUB_PREFIX_ARCHIVE } else { PUB_PREFIX };
+        format!("{prefix}{}\n", hex(&self.to_raw()))
     }
 
     pub fn from_text(s: &str) -> Result<Self, String> {
@@ -384,21 +449,37 @@ impl PublicKey {
         if OLD_PREFIXES.iter().any(|p| s.starts_with(p)) {
             return Err(OLD_KEY.into());
         }
-        Self::from_raw(&unhex(s.strip_prefix(PUB_PREFIX).ok_or("not an HC640 public key")?)?)
+        if let Some(body) = s.strip_prefix(PUB_PREFIX_ARCHIVE) {
+            let pk = Self::from_raw(&unhex(body)?)?;
+            return if pk.is_archive() { Ok(pk) } else { Err("archive public key has wrong length".into()) };
+        }
+        let pk = Self::from_raw(&unhex(s.strip_prefix(PUB_PREFIX).ok_or("not an HC640 public key")?)?)?;
+        if pk.is_archive() {
+            return Err("public key has wrong length".into());
+        }
+        Ok(pk)
     }
 
-    /// Full identity public key as raw bytes: x25519 || mlkem_ek || ed25519 || mldsa.
+    /// Full identity public key as raw bytes: x25519 || mlkem_ek || ed25519 || mldsa [|| frodo_pk].
     pub fn to_raw(&self) -> Vec<u8> {
         let v = self.verify.as_ref().expect("identity keys have signing keys");
-        [self.x.as_slice(), &self.ek, &v.ed, &v.dsa].concat()
+        let frodo: &[u8] = self.frodo.as_deref().unwrap_or(&[]);
+        [self.x.as_slice(), &self.ek, &v.ed, &v.dsa, frodo].concat()
     }
 
     pub fn from_raw(b: &[u8]) -> Result<Self, String> {
-        if b.len() != X_LEN + EK_LEN + ED_PUB_LEN + DSA_PUB_LEN {
+        const BASE: usize = X_LEN + EK_LEN + ED_PUB_LEN + DSA_PUB_LEN;
+        if b.len() != BASE && b.len() != BASE + FRODO_PK_LEN {
             return Err("public key has wrong length".into());
         }
         let mut pk = Self::enc_from_raw(&b[..X_LEN + EK_LEN])?;
         let o = X_LEN + EK_LEN;
+        if b.len() > BASE {
+            let f = &b[BASE..];
+            FrodoEk::from_bytes(FRODO, f).map_err(|_| "invalid FrodoKEM public key")?;
+            pk.frodo = Some(f.to_vec());
+        }
+        let b = &b[..BASE];
         let v = VerifyKeys { ed: b[o..o + ED_PUB_LEN].try_into().unwrap(), dsa: b[o + ED_PUB_LEN..].to_vec() };
         ed25519_dalek::VerifyingKey::from_bytes(&v.ed).map_err(|_| "invalid Ed25519 public key")?;
         pk.verify = Some(v);
@@ -418,7 +499,7 @@ impl PublicKey {
         }
         let ek = b[X_LEN..].to_vec();
         EncapsulationKey::<MlKem1024>::new_from_slice(&ek).map_err(|_| "invalid ML-KEM public key")?;
-        Ok(PublicKey { x, ek, verify: None })
+        Ok(PublicKey { x, ek, verify: None, frodo: None })
     }
 
     pub fn enc_raw(&self) -> Vec<u8> {
@@ -450,6 +531,67 @@ pub fn encapsulate(pk: &PublicKey) -> Result<(Vec<u8>, [u8; 32]), String> {
     Ok((header, combine(&ss_m, &ss_x, &ct, &eph_pub, &pk.x)))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn combine_archive(ss_m: &[u8], ss_f: &[u8], ss_x: &[u8; 32], ct_m: &[u8], ct_f: &[u8], eph_pub: &[u8; 32], recip_pub: &[u8; 32]) -> [u8; 32] {
+    debug_assert_eq!(ct_m.len(), CT_LEN);
+    debug_assert_eq!(ct_f.len(), FRODO_CT_LEN);
+    let mut m = Hmac::<Sha256>::new_from_slice(b"HC640 archive hybrid v1").unwrap();
+    for part in [ss_m, ss_f, ss_x, ct_m, ct_f, eph_pub, recip_pub] {
+        m.update(part);
+    }
+    m.finalize().into_bytes().into()
+}
+
+/// Archive encapsulation (recipient must be an archive key). Returns (wire header, master key).
+pub fn encapsulate_archive(pk: &PublicKey) -> Result<(Vec<u8>, [u8; 32]), String> {
+    let f = pk.frodo.as_ref().ok_or("not an archive key")?;
+    let mut header = Vec::with_capacity(ARCHIVE_HEADER_LEN);
+    let eph: [u8; 32] = random();
+    let eph_pub = x25519(eph, X25519_BASEPOINT_BYTES);
+    let ss_x = x25519(eph, pk.x);
+    if ss_x == [0u8; 32] {
+        return Err("recipient X25519 key is invalid (low-order point)".into());
+    }
+    let ek = EncapsulationKey::<MlKem1024>::new_from_slice(&pk.ek).map_err(|_| "invalid ML-KEM public key")?;
+    let (ct_m, ss_m) = ek.encapsulate();
+    let fek = FrodoEk::from_bytes(FRODO, f).map_err(|_| "invalid FrodoKEM public key")?;
+    let p = FRODO.params();
+    let mut mu = vec![0u8; p.message_length];
+    let mut salt = vec![0u8; p.salt_length];
+    getrandom::getrandom(&mut mu).map_err(|e| e.to_string())?;
+    getrandom::getrandom(&mut salt).map_err(|e| e.to_string())?;
+    let (ct_f, ss_f) = FRODO.encapsulate(&fek, &mu, &salt).map_err(|_| "FrodoKEM encapsulation failed")?;
+    mu.zeroize();
+    header.extend_from_slice(&eph_pub);
+    header.extend_from_slice(&ct_m);
+    header.extend_from_slice(ct_f.value());
+    let master = combine_archive(&ss_m, ss_f.value(), &ss_x, &ct_m, ct_f.value(), &eph_pub, &pk.x);
+    Ok((header, master))
+}
+
+/// Archive decapsulation. As with ML-KEM, a tampered FrodoKEM ciphertext yields a pseudorandom
+/// secret (implicit rejection) and the message then fails authentication.
+pub fn decapsulate_archive(sk: &SecretKey, header: &[u8]) -> Result<[u8; 32], String> {
+    let seed = sk.frodo.as_ref().ok_or("this message was sent to an archive key; this key has no FrodoKEM part")?;
+    if header.len() != ARCHIVE_HEADER_LEN {
+        return Err("message too short".into());
+    }
+    let eph_pub: [u8; 32] = header[..X_LEN].try_into().unwrap();
+    let ss_x = x25519(sk.x, eph_pub);
+    if ss_x == [0u8; 32] {
+        return Err("invalid ephemeral key in message".into());
+    }
+    let (dk, _) = MlKem1024::from_seed(&sk.seed.into());
+    let ct_m = &header[X_LEN..HEADER_LEN];
+    let ss_m = dk.decapsulate_slice(ct_m).map_err(|_| "bad ML-KEM ciphertext length")?;
+    let ct_f = &header[HEADER_LEN..];
+    let (_, fdk) = frodo_keypair(seed);
+    let ct = FrodoCt::from_bytes(FRODO, ct_f).map_err(|_| "bad FrodoKEM ciphertext length")?;
+    let ss_f = FRODO.decapsulate_shared_secret(&fdk, &ct).map_err(|_| "FrodoKEM decapsulation failed")?;
+    let recip_pub = x25519(sk.x, X25519_BASEPOINT_BYTES);
+    Ok(combine_archive(&ss_m, ss_f.value(), &ss_x, ct_m, ct_f, &eph_pub, &recip_pub))
+}
+
 pub fn decapsulate(sk: &SecretKey, header: &[u8]) -> Result<[u8; 32], String> {
     if header.len() != HEADER_LEN {
         return Err("message too short".into());
@@ -473,6 +615,77 @@ pub fn decapsulate(sk: &SecretKey, header: &[u8]) -> Result<[u8; 32], String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frodo_sizes_match_the_algorithm() {
+        let p = FRODO.params();
+        assert_eq!(p.key_seed_length, FRODO_SEED_LEN);
+        assert_eq!(p.encryption_key_length, FRODO_PK_LEN);
+        assert_eq!(p.ciphertext_length, FRODO_CT_LEN);
+        assert_eq!(p.claimed_nist_level, 5);
+    }
+
+    #[test]
+    fn archive_roundtrip_text_and_protected() {
+        let sk = SecretKey::generate_archive();
+        assert!(sk.is_archive());
+        let pk = PublicKey::from_text(&sk.public().to_text()).unwrap();
+        assert!(pk.is_archive());
+        assert!(sk.public().to_text().starts_with(PUB_PREFIX_ARCHIVE));
+        let (hdr, master) = encapsulate_archive(&pk).unwrap();
+        assert_eq!(hdr.len(), ARCHIVE_HEADER_LEN);
+        assert_eq!(decapsulate_archive(&sk, &hdr).unwrap(), master);
+        // Secret key survives both file forms.
+        let plain = SecretKey::from_text(&sk.to_text()).unwrap();
+        assert_eq!(decapsulate_archive(&plain, &hdr).unwrap(), master);
+        let kdf = crate::format::KdfParams { m_cost_kib: MIN_KEYFILE_M_KIB, t_cost: MIN_KEYFILE_T, lanes: 1 };
+        let prot = SecretKey::from_protected_text(&sk.to_protected_text(b"pw", kdf).unwrap(), b"pw").unwrap();
+        assert!(prot.is_archive());
+        assert_eq!(decapsulate_archive(&prot, &hdr).unwrap(), master);
+        // Signing still works and the archive fingerprint covers the FrodoKEM key.
+        let sig = sk.sign(b"psalm 23").unwrap();
+        pk.verify(b"psalm 23", &sig).unwrap();
+    }
+
+    #[test]
+    fn archive_fingerprint_covers_frodo_key() {
+        let sk = SecretKey::generate_archive();
+        let mut raw = sk.public().to_raw();
+        let fp = PublicKey::from_raw(&raw).unwrap().fingerprint().unwrap();
+        // Swap in another archive key's FrodoKEM half: still loads, different fingerprint.
+        let other = SecretKey::generate_archive().public().to_raw();
+        let n = raw.len();
+        raw[n - FRODO_PK_LEN..].copy_from_slice(&other[n - FRODO_PK_LEN..]);
+        assert_ne!(PublicKey::from_raw(&raw).unwrap().fingerprint().unwrap(), fp);
+        // Stripping the FrodoKEM key (a downgrade) changes the fingerprint too.
+        let stripped = PublicKey::from_raw(&raw[..n - FRODO_PK_LEN]).unwrap();
+        assert!(!stripped.is_archive());
+        assert_ne!(stripped.fingerprint().unwrap(), fp);
+    }
+
+    #[test]
+    fn archive_prefixes_cannot_be_mixed() {
+        let sk = SecretKey::generate_archive();
+        let t = sk.public().to_text().replace(PUB_PREFIX_ARCHIVE, PUB_PREFIX);
+        assert!(PublicKey::from_text(&t).is_err());
+        let normal = SecretKey::generate().public().to_text().replace(PUB_PREFIX, PUB_PREFIX_ARCHIVE);
+        assert!(PublicKey::from_text(&normal).is_err());
+    }
+
+    #[test]
+    fn archive_every_component_is_bound() {
+        let sk = SecretKey::generate_archive();
+        let (hdr, master) = encapsulate_archive(&sk.public()).unwrap();
+        // One flipped bit in each part of the header: X25519, ML-KEM ct, FrodoKEM ct (start, end).
+        for at in [0, X_LEN + 7, HEADER_LEN + 3, ARCHIVE_HEADER_LEN - 1] {
+            let mut h = hdr.clone();
+            h[at] ^= 1;
+            assert_ne!(decapsulate_archive(&sk, &h).ok(), Some(master), "flip at {at} not detected");
+        }
+        // A normal key can't open it, and a short header is refused.
+        assert!(decapsulate_archive(&SecretKey::generate(), &hdr).is_err());
+        assert!(decapsulate_archive(&sk, &hdr[..HEADER_LEN]).is_err());
+    }
 
     #[test]
     fn hybrid_roundtrip_and_text_encoding() {
@@ -548,8 +761,8 @@ mod tests {
     fn fingerprint_covers_encryption_keys() {
         let a = SecretKey::generate().public();
         let b = SecretKey::generate().public();
-        let swapped_x = PublicKey { x: b.x, ek: a.ek.clone(), verify: Some(VerifyKeys { ed: a.verify.as_ref().unwrap().ed, dsa: a.verify.as_ref().unwrap().dsa.clone() }) };
-        let swapped_ek = PublicKey { x: a.x, ek: b.ek.clone(), verify: Some(VerifyKeys { ed: a.verify.as_ref().unwrap().ed, dsa: a.verify.as_ref().unwrap().dsa.clone() }) };
+        let swapped_x = PublicKey { x: b.x, ek: a.ek.clone(), verify: Some(VerifyKeys { ed: a.verify.as_ref().unwrap().ed, dsa: a.verify.as_ref().unwrap().dsa.clone() }), frodo: None };
+        let swapped_ek = PublicKey { x: a.x, ek: b.ek.clone(), verify: Some(VerifyKeys { ed: a.verify.as_ref().unwrap().ed, dsa: a.verify.as_ref().unwrap().dsa.clone() }), frodo: None };
         assert_ne!(a.fingerprint(), swapped_x.fingerprint());
         assert_ne!(a.fingerprint(), swapped_ek.fingerprint());
     }

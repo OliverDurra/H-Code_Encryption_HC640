@@ -15,7 +15,9 @@ HC640 — H-Code Encryption (EXPERIMENTAL, unreviewed; do not protect real data)
 USAGE:
   hc640 keygen                          print a random 256-bit key (64 hex chars)
   hc640 pq-keygen NAME [--unprotected]  make a post-quantum key pair: NAME.pub (share) + NAME.sec (keep);
-                                        NAME.sec is passphrase-protected unless --unprotected
+                                        NAME.sec is passphrase-protected unless --unprotected;
+                                        --archive adds FrodoKEM-1344 (plain LWE) as a third KEM:
+                                        for long-term stored data; ~21.7 KB more per message
   hc640 protect FILE.sec                passphrase-protect an existing unprotected key file in place
   hc640 fingerprint FILE.pub [--long]  show a key's glyph fingerprint + words to read aloud
                                         (--long: 12 glyphs, plus the full hex)
@@ -349,6 +351,7 @@ fn main() {
     // Needed before key files are loaded, so read it first.
     let pass_file: Option<String> = args.windows(2).find(|w| w[0] == "--key-passphrase-file").map(|w| w[1].clone());
     let mut unprotected = false;
+    let mut archive = false;
     let mut long = false;
     let mut answer: Option<String> = None;
     let mut src = None;
@@ -415,6 +418,10 @@ fn main() {
             }
             "--unprotected" => {
                 unprotected = true;
+                None
+            }
+            "--archive" => {
+                archive = true;
                 None
             }
             "--long" => {
@@ -526,7 +533,7 @@ fn main() {
                     die(&format!("{p} already exists; not overwriting"));
                 }
             }
-            let sk = pq::SecretKey::generate();
+            let sk = if archive { pq::SecretKey::generate_archive() } else { pq::SecretKey::generate() };
             let text = if unprotected {
                 eprintln!("hc640: warning: writing {sec_path} WITHOUT a passphrase (--unprotected)");
                 sk.to_text()
@@ -536,7 +543,7 @@ fn main() {
             };
             write_secret_file(&sec_path, &text);
             std::fs::write(&pub_path, sk.public().to_text()).unwrap_or_else(|e| die(&format!("{pub_path}: {e}")));
-            eprintln!("wrote {pub_path} (share this) and {sec_path} (keep private)");
+            eprintln!("wrote {pub_path} (share this) and {sec_path} (keep private){}", if archive { "; archive key: ML-KEM-1024 + FrodoKEM-1344 + X25519" } else { "" });
             eprintln!("fingerprint: {}", pq::fingerprint_glyphs(&sk.public().fingerprint().unwrap()));
         }
         "protect" => {

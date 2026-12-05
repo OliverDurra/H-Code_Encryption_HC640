@@ -29,6 +29,8 @@
 //!            wrap_key_i = HMAC-SHA256(hybrid secret_i, "HC640 multi wrap v1" || file_id || count || i)
 //!   kdf = 4  forward-secret: to the recipient's short-lived epoch key: epoch_id (16) || eph_x25519 (32)
 //!            || mlkem_ct (1568). Unreadable once the recipient deletes that epoch's secret.
+//!   kdf = 5  archive public key (ML-KEM-1024 + FrodoKEM-1344 + X25519): eph_x25519 (32)
+//!            || mlkem_ct (1568) || frodo_ct (21696). Used automatically for an archive key.
 //!
 //! Encryption: the chosen suite (see `suite.rs`), with the header (everything before the
 //! ciphertext, including KDF params, nonce and suite byte) as associated data. Every tag is
@@ -61,6 +63,7 @@ const KDF_ARGON2ID: u8 = 1;
 const KDF_HYBRID_PQ: u8 = 2;
 const KDF_MULTI: u8 = 3;
 const KDF_EPOCH: u8 = 4;
+const KDF_ARCHIVE: u8 = 5;
 pub const MAX_RECIPIENTS: usize = 64;
 const STANZA_LEN: usize = pq::HEADER_LEN + 32 + 2 * TAG;
 const ARGON_PARAMS_LEN: usize = 4 + 4 + 1 + SALT;
@@ -232,6 +235,12 @@ pub(crate) fn kdf_block(secret: Secret, salt: &[u8; SALT], kdf: KdfParams) -> Re
             b.extend_from_slice(salt);
             password_to_key(pw, salt, kdf)?
         }
+        Secret::Recipient(pk) if pk.is_archive() => {
+            b.push(KDF_ARCHIVE);
+            let (header, master) = pq::encapsulate_archive(pk)?;
+            b.extend_from_slice(&header);
+            master
+        }
         Secret::Recipient(pk) => {
             b.push(KDF_HYBRID_PQ);
             let (header, master) = pq::encapsulate(pk)?;
@@ -248,6 +257,10 @@ pub(crate) fn kdf_block(secret: Secret, salt: &[u8; SALT], kdf: KdfParams) -> Re
         Secret::Recipients(pks) => {
             if pks.is_empty() || pks.len() > MAX_RECIPIENTS {
                 return Err(format!("between 1 and {MAX_RECIPIENTS} recipients"));
+            }
+            // Refuse rather than silently drop the FrodoKEM layer an archive key asked for.
+            if pks.iter().any(|pk| pk.is_archive()) {
+                return Err("archive keys can't be combined with other recipients yet; send to each archive key separately".into());
             }
             let count = pks.len() as u8;
             let mut file_id = [0u8; 16];
@@ -310,6 +323,7 @@ pub(crate) fn kdf_params_len(kdf_byte: u8, next: Option<u8>) -> Option<usize> {
         KDF_HYBRID_PQ => Some(pq::HEADER_LEN),
         KDF_MULTI => next.filter(|&c| c >= 1 && c as usize <= MAX_RECIPIENTS).map(|c| 1 + 16 + c as usize * STANZA_LEN),
         KDF_EPOCH => Some(16 + pq::HEADER_LEN),
+        KDF_ARCHIVE => Some(pq::ARCHIVE_HEADER_LEN),
         _ => None,
     }
 }
@@ -354,10 +368,13 @@ pub(crate) fn kdf_open(block: &[u8], secret: Secret) -> Result<[u8; KEY], String
             )?;
             pq::decapsulate(&held.key, &p[16..])
         }
+        (KDF_ARCHIVE, Secret::Identity(sk) | Secret::Keyring(sk, _)) => {
+            pq::decapsulate_archive(sk, params.get(..pq::ARCHIVE_HEADER_LEN).ok_or("message too short")?)
+        }
         (KDF_EPOCH, Secret::Identity(_)) => Err("this message was sent to an epoch key; decrypt with --identity (HC640 loads your epoch keys)".into()),
         (KDF_RAW, _) => Err("this message was encrypted with a key; use --key".into()),
         (KDF_ARGON2ID, _) => Err("this message was encrypted with a password; use --password".into()),
-        (KDF_HYBRID_PQ | KDF_MULTI | KDF_EPOCH, _) => Err("this message was encrypted to a public key; use --identity".into()),
+        (KDF_HYBRID_PQ | KDF_MULTI | KDF_EPOCH | KDF_ARCHIVE, _) => Err("this message was encrypted to a public key; use --identity".into()),
         (k, _) => Err(format!("unknown key type {k}")),
     }
 }
@@ -415,7 +432,7 @@ pub fn kind_of_kdf_byte(b: u8) -> Option<KeyKind> {
     match b {
         KDF_RAW => Some(KeyKind::Key),
         KDF_ARGON2ID => Some(KeyKind::Password),
-        KDF_HYBRID_PQ | KDF_MULTI | KDF_EPOCH => Some(KeyKind::PublicKey),
+        KDF_HYBRID_PQ | KDF_MULTI | KDF_EPOCH | KDF_ARCHIVE => Some(KeyKind::PublicKey),
         _ => None,
     }
 }
@@ -425,7 +442,7 @@ pub fn key_kind(syms: &[Symbol]) -> Result<KeyKind, String> {
     match msg.get(..2) {
         Some([VERSION, KDF_RAW]) => Ok(KeyKind::Key),
         Some([VERSION, KDF_ARGON2ID]) => Ok(KeyKind::Password),
-        Some([VERSION, KDF_HYBRID_PQ | KDF_MULTI | KDF_EPOCH]) => Ok(KeyKind::PublicKey),
+        Some([VERSION, KDF_HYBRID_PQ | KDF_MULTI | KDF_EPOCH | KDF_ARCHIVE]) => Ok(KeyKind::PublicKey),
         Some([VERSION, k]) => Err(format!("unknown key type {k}")),
         Some([v, _]) => Err(format!("unsupported HC640 version {v} (expected {VERSION})")),
         _ => Err("message too short".into()),
@@ -832,6 +849,31 @@ mod tests {
             // Without a demand, any plane opens and says which it was.
             assert_eq!(open_verified(Secret::Key(&key), &plane_msg(p, &key), None).unwrap().plane, p);
         }
+    }
+
+    #[test]
+    fn archive_key_messages() {
+        let sk = pq::SecretKey::generate_archive();
+        let pk = sk.public();
+        let syms = seal_signed(Secret::Recipient(&pk), &N, &S, FAST, b"for the long haul", Some(&sk)).unwrap();
+        let bytes = glyph::symbols_to_bytes(&syms).unwrap();
+        assert_eq!(bytes[1], KDF_ARCHIVE);
+        // The CLI routes on these before decrypting; an unknown kind fails there, not here.
+        assert!(matches!(key_kind(&syms), Ok(KeyKind::PublicKey)));
+        assert!(matches!(kind_of_kdf_byte(KDF_ARCHIVE), Some(KeyKind::PublicKey)));
+        assert!(bytes.len() > 2 + pq::ARCHIVE_HEADER_LEN);
+        let o = open_verified(Secret::Identity(&sk), &syms, Some(&pk)).unwrap();
+        assert_eq!(o.plaintext, b"for the long haul");
+        assert!(o.verified);
+        // A normal identity can't open it, and an archive key can't hide in a multi-recipient
+        // message (that would silently drop its FrodoKEM layer).
+        assert!(open(Secret::Identity(&pq::SecretKey::generate()), &syms).is_err());
+        let other = pq::SecretKey::generate().public();
+        assert!(seal(Secret::Recipients(&[pk.clone(), other]), &N, &S, FAST, b"x").unwrap_err().contains("archive"));
+        // Relabelling the key type as an ordinary PQ message fails (wrong length / wrong key).
+        let mut b = bytes.clone();
+        b[1] = KDF_HYBRID_PQ;
+        assert!(open(Secret::Identity(&sk), &glyph::bytes_to_symbols(&b)).is_err());
     }
 
     #[test]
