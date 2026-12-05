@@ -170,7 +170,7 @@ impl Reader {
             _ => return Err("not a batch OPEN frame".into()),
         }
         let kdf_byte = *frame.get(2).ok_or("batch OPEN too short")?;
-        let plen = format::kdf_params_len(kdf_byte, frame.get(3).copied()).ok_or_else(|| format!("unknown key type {kdf_byte}"))?;
+        let plen = format::kdf_params_len(kdf_byte, &frame[3..]).map_err(|e| if e == "message too short" { "batch OPEN too short".into() } else { e })?;
         let kb_end = 3 + plen;
         if frame.len() != kb_end + ID_LEN + 3 {
             return Err("batch OPEN has the wrong length".into());
@@ -324,11 +324,14 @@ mod tests {
         let msgs: Vec<&[u8]> = vec![b"one", b"", b"three", &[7u8; 5000]];
         let (bob, carol) = (pq::SecretKey::generate(), pq::SecretKey::generate());
         let pubs = [bob.public(), carol.public()];
+        let dave = pq::SecretKey::generate_agile(&[crate::kem::KemId::X25519, crate::kem::KemId::Frodo1344]).unwrap();
+        let dave_pub = dave.public();
         let cases: Vec<(Secret, Secret)> = vec![
             (Secret::Key(&K), Secret::Key(&K)),
             (Secret::Password(b"pw"), Secret::Password(b"pw")),
             (Secret::Recipient(&pubs[0]), Secret::Identity(&bob)),
             (Secret::Recipients(&pubs), Secret::Identity(&carol)),
+            (Secret::Recipient(&dave_pub), Secret::Identity(&dave)),
         ];
         for (enc, dec) in cases {
             let f = make(enc, None, &msgs);

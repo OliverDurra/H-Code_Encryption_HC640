@@ -17,16 +17,16 @@
 //!
 //! Wire header (after version || kdf=2):  eph_x25519_pub (32) || mlkem_ciphertext (1568)
 //!
-//! Archive keys add a third, independent component: FrodoKEM-1344-SHAKE (plain LWE, no ring or
-//! module structure, NIST category 5). Messages to an archive key carry all three ciphertexts and
+//! Agile keys (crypto agility): the key names any set of 2+ KEMs from `kem.rs`, at least one
+//! post-quantum, and a sender must use exactly that set. The header carries the set and every
+//! component's ciphertext, and
 //!
-//!   master = HMAC-SHA256("HC640 archive hybrid v1", ss_mlkem || ss_frodo || ss_x25519 || mlkem_ct
-//!                        || frodo_ct || eph_x25519_pub || recipient_x25519_pub)
+//!   master = HMAC-SHA256("HC640 agile hybrid v1", n || ids || ss_1 .. ss_n || ct_1 .. ct_n || R)
+//!   R      = SHA-256("HC640 agile recipient v1" || pk_1 || .. || pk_n)
 //!
-//! so the key survives unless ML-KEM, FrodoKEM AND X25519 all fail. FrodoKEM is the hedge against
-//! attacks on the algebraic structure ML-KEM relies on (Module-LWE); it costs ~21.6 KB per message
-//! and ~21.5 KB of public key, which is why it is opt-in, for long-lived stored data.
-//! Archive wire header: eph_x25519_pub (32) || mlkem_ciphertext (1568) || frodo_ciphertext (21696)
+//! the generic combiner over n KEMs: secret while ANY component is. Swapping math out is a new key
+//! with a different set; the IDs are in the fingerprint, so nobody can strip a component unnoticed.
+//! Agile wire header: n (1) || ids (n) || ct_1 || .. || ct_n   (lengths fixed by each ID)
 //!
 //! Signatures: hybrid ML-DSA-65 (NIST FIPS 204) + Ed25519. Both must verify.
 //! Signature block: signer fingerprint (32) || ed25519 sig (64) || ml-dsa-65 sig (3309)
@@ -35,6 +35,7 @@
 //! keys, so the encryption half of a .pub could be swapped without changing the fingerprint.)
 
 use ed25519_dalek::Signer as _;
+use crate::kem::{self, KemId};
 use frodo_kem_rs::{Algorithm as Frodo, Ciphertext as FrodoCt, DecryptionKey as FrodoDk, EncryptionKey as FrodoEk};
 use hmac::{Hmac, Mac};
 use ml_dsa::{Keypair as _, MlDsa65};
@@ -57,7 +58,6 @@ const FRODO: Frodo = Frodo::FrodoKem1344Shake;
 pub const FRODO_SEED_LEN: usize = 112;
 pub const FRODO_PK_LEN: usize = 21520;
 pub const FRODO_CT_LEN: usize = 21696;
-pub const ARCHIVE_HEADER_LEN: usize = HEADER_LEN + FRODO_CT_LEN;
 
 pub const ED_PUB_LEN: usize = 32;
 pub const ED_SIG_LEN: usize = 64;
@@ -73,9 +73,9 @@ const DSA_CTX: &[u8] = b"HC640 v4 signature";
 // (v1/v2 used ML-KEM-768; those keys are not compatible and are rejected with a clear message.)
 const PUB_PREFIX: &str = "HC640-PUBLIC-3:";
 const SEC_PREFIX: &str = "HC640-SECRET-3:"; // unprotected (plain hex)
-/// Archive keys: the same fields followed by the FrodoKEM public key / seed.
-const PUB_PREFIX_ARCHIVE: &str = "HC640-PUBLIC-A1:";
-const SEC_PREFIX_ARCHIVE: &str = "HC640-SECRET-A1:";
+/// Agile keys: the same fields followed by n || ids || each extra component's public key / seed.
+const PUB_PREFIX_AGILE: &str = "HC640-PUBLIC-K1:";
+const SEC_PREFIX_AGILE: &str = "HC640-SECRET-K1:";
 /// Passphrase-protected secret key file:
 ///   "HC640-SECRET-5:" base64url( m_cost (u32 BE) || t_cost (u32 BE) || lanes (1) || salt (16)
 ///                                || nonce (24) || suite (1) || cascade-sealed secret (160 + 32) )
@@ -83,7 +83,8 @@ const SEC_PREFIX_ARCHIVE: &str = "HC640-SECRET-A1:";
 const SEC_PREFIX_PROTECTED: &str = "HC640-SECRET-5:"; // v5: sealed with HC640 cipher v3
 const SEC_PREFIX_PROTECTED_V4: &str = "HC640-SECRET-4:";
 const SECRET_LEN: usize = X_LEN + SEED_LEN + 64;
-const ARCHIVE_SECRET_LEN: usize = SECRET_LEN + FRODO_SEED_LEN;
+/// Bound on the agile tail of a secret key (n, ids, extra seeds).
+const MAX_AGILE_SECRET_TAIL: usize = 1 + kem::MAX_COMPONENTS + kem::MAX_COMPONENTS * 256;
 /// Minimum Argon2id cost accepted in a protected key file (OWASP minimum: 19 MiB, 2 passes).
 const MIN_KEYFILE_M_KIB: u32 = 19 * 1024;
 const MIN_KEYFILE_T: u32 = 2;
@@ -101,8 +102,51 @@ pub struct PublicKey {
     x: [u8; X_LEN],
     ek: Vec<u8>,
     verify: Option<VerifyKeys>,
-    /// FrodoKEM-1344 public key, for archive keys only.
-    frodo: Option<Vec<u8>>,
+    /// Agile keys only: the KEM set, and the public keys of components beyond the base
+    /// X25519 + ML-KEM (in ID order, concatenated).
+    agile: Option<Agile>,
+}
+
+/// An agile key's KEM set and the concatenated extra parts (public keys, or seeds in a secret key).
+#[derive(Clone)]
+struct Agile {
+    ids: Vec<KemId>,
+    extra: Vec<u8>,
+}
+
+impl Agile {
+    /// n || ids || extra
+    fn tail(&self) -> Vec<u8> {
+        let mut t = vec![self.ids.len() as u8];
+        t.extend(self.ids.iter().map(|&k| k as u8));
+        t.extend_from_slice(&self.extra);
+        t
+    }
+
+    fn parse(b: &[u8], seeds: bool) -> Result<Self, String> {
+        let n = *b.first().ok_or("agile key too short")? as usize;
+        let ids = b.get(1..1 + n).ok_or("agile key too short")?.iter().map(|&x| KemId::from_byte(x)).collect::<Result<Vec<_>, _>>()?;
+        kem::check_set(&ids)?;
+        let extra = b[1 + n..].to_vec();
+        let want: usize = ids.iter().map(|&k| if k.extra_seed_len() == 0 { 0 } else if seeds { k.extra_seed_len() } else { k.pk_len() }).sum();
+        if extra.len() != want {
+            return Err("agile key has wrong length".into());
+        }
+        Ok(Agile { ids, extra })
+    }
+
+    /// The extra part for `id`, if this key has one.
+    fn part(&self, id: KemId, seeds: bool) -> Option<&[u8]> {
+        let mut o = 0;
+        for &k in &self.ids {
+            let len = if k.extra_seed_len() == 0 { 0 } else if seeds { k.extra_seed_len() } else { k.pk_len() };
+            if k == id {
+                return (len > 0).then(|| &self.extra[o..o + len]);
+            }
+            o += len;
+        }
+        None
+    }
 }
 
 pub struct SecretKey {
@@ -110,8 +154,8 @@ pub struct SecretKey {
     seed: [u8; SEED_LEN],
     /// (ed25519 seed, ml-dsa seed)
     sign: Option<([u8; 32], [u8; 32])>,
-    /// FrodoKEM key-generation seed, for archive keys only.
-    frodo: Option<[u8; FRODO_SEED_LEN]>,
+    /// Agile keys only: the KEM set and the extra components' seeds.
+    agile: Option<Agile>,
 }
 
 impl std::fmt::Debug for SecretKey {
@@ -129,8 +173,8 @@ impl Drop for SecretKey {
             a.zeroize();
             b.zeroize();
         }
-        if let Some(f) = &mut self.frodo {
-            f.zeroize();
+        if let Some(a) = &mut self.agile {
+            a.extra.zeroize();
         }
     }
 }
@@ -155,7 +199,7 @@ pub fn parse_protected(text: &str) -> Result<ProtectedParts, String> {
     }
     let body = text.trim().strip_prefix(SEC_PREFIX_PROTECTED).ok_or("not a protected HC640 secret key")?;
     let b = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body).map_err(|_| "corrupt key file")?;
-    if b.len() != PROTECTED_HEAD + SECRET_LEN + 32 && b.len() != PROTECTED_HEAD + ARCHIVE_SECRET_LEN + 32 {
+    if b.len() < PROTECTED_HEAD + SECRET_LEN + 32 || b.len() > PROTECTED_HEAD + SECRET_LEN + MAX_AGILE_SECRET_TAIL + 32 {
         return Err("corrupt key file (wrong length)".into());
     }
     let kdf = crate::format::KdfParams {
@@ -197,17 +241,18 @@ pub fn fingerprint_glyphs(fp: &[u8; FP_LEN]) -> String {
     format!("{}  ({})", crate::words::glyph_line(&g), crate::words::word_line(&g))
 }
 
-fn fingerprint(x: &[u8], ek: &[u8], ed: &[u8], dsa: &[u8], frodo: Option<&[u8]>) -> [u8; FP_LEN] {
+/// `agile_tail` = n || ids || extra public keys, for agile keys.
+fn fingerprint(x: &[u8], ek: &[u8], ed: &[u8], dsa: &[u8], agile_tail: Option<&[u8]>) -> [u8; FP_LEN] {
     let mut h = Sha256::new();
-    match frodo {
+    match agile_tail {
         None => h.update(b"HC640 fingerprint v2"),
-        Some(_) => h.update(b"HC640 fingerprint archive v1"),
+        Some(_) => h.update(b"HC640 fingerprint agile v1"),
     }
     for part in [x, ek, ed, dsa] {
         h.update(part);
     }
-    if let Some(f) = frodo {
-        h.update(f);
+    if let Some(t) = agile_tail {
+        h.update(t);
     }
     h.finalize().into()
 }
@@ -238,16 +283,34 @@ fn unhex(s: &str) -> Result<Vec<u8>, String> {
 
 impl SecretKey {
     pub fn generate() -> Self {
-        SecretKey { x: random(), seed: random(), sign: Some((random(), random())), frodo: None }
+        SecretKey { x: random(), seed: random(), sign: Some((random(), random())), agile: None }
     }
 
-    /// A new archive identity: as `generate`, plus a FrodoKEM-1344 key.
+    /// A new agile identity that senders must reach with exactly the KEMs in `ids`.
+    pub fn generate_agile(ids: &[KemId]) -> Result<Self, String> {
+        kem::check_set(ids)?;
+        let mut extra = Vec::new();
+        for &k in ids {
+            let mut s = vec![0u8; k.extra_seed_len()];
+            getrandom::getrandom(&mut s).map_err(|e| e.to_string())?;
+            extra.extend_from_slice(&s);
+            s.zeroize();
+        }
+        Ok(SecretKey { agile: Some(Agile { ids: ids.to_vec(), extra }), ..Self::generate() })
+    }
+
+    /// The archive preset: X25519 + ML-KEM-1024 + FrodoKEM-1344.
     pub fn generate_archive() -> Self {
-        SecretKey { frodo: Some(random()), ..Self::generate() }
+        Self::generate_agile(&[KemId::X25519, KemId::MlKem1024, KemId::Frodo1344]).expect("valid preset")
     }
 
-    pub fn is_archive(&self) -> bool {
-        self.frodo.is_some()
+    /// The KEM set senders must use, for agile keys.
+    pub fn kems(&self) -> Option<&[KemId]> {
+        self.agile.as_ref().map(|a| a.ids.as_slice())
+    }
+
+    fn frodo_seed(&self) -> Option<[u8; FRODO_SEED_LEN]> {
+        self.agile.as_ref()?.part(KemId::Frodo1344, true).map(|s| s.try_into().unwrap())
     }
 
     pub fn public(&self) -> PublicKey {
@@ -256,13 +319,24 @@ impl SecretKey {
             ed: ed25519_dalek::SigningKey::from_bytes(&ed).verifying_key().to_bytes(),
             dsa: ml_dsa::SigningKey::<MlDsa65>::from_seed(&dsa.into()).verifying_key().encode().to_vec(),
         });
-        let frodo = self.frodo.as_ref().map(|f| frodo_keypair(f).0.value().to_vec());
-        PublicKey { x: x25519(self.x, X25519_BASEPOINT_BYTES), ek: ek.to_bytes().to_vec(), verify, frodo }
+        let agile = self.agile.as_ref().map(|a| Agile {
+            ids: a.ids.clone(),
+            extra: a.ids.iter().flat_map(|&k| self.extra_public(k)).collect(),
+        });
+        PublicKey { x: x25519(self.x, X25519_BASEPOINT_BYTES), ek: ek.to_bytes().to_vec(), verify, agile }
+    }
+
+    /// The public key of a component beyond the base X25519 + ML-KEM (empty for those two).
+    fn extra_public(&self, k: KemId) -> Vec<u8> {
+        match k {
+            KemId::X25519 | KemId::MlKem1024 => Vec::new(),
+            KemId::Frodo1344 => frodo_keypair(&self.frodo_seed().expect("agile key holds its seeds")).0.value().to_vec(),
+        }
     }
 
     /// A new encryption-only key pair (no signing keys): used for short-lived epoch keys.
     pub fn generate_encryption_only() -> Self {
-        SecretKey { x: random(), seed: random(), sign: None, frodo: None }
+        SecretKey { x: random(), seed: random(), sign: None, agile: None }
     }
 
     /// The encryption half of the secret: x25519 scalar || ML-KEM seed (96 bytes).
@@ -274,13 +348,13 @@ impl SecretKey {
         if b.len() != X_LEN + SEED_LEN {
             return Err("encryption secret has wrong length".into());
         }
-        Ok(SecretKey { x: b[..X_LEN].try_into().unwrap(), seed: b[X_LEN..].try_into().unwrap(), sign: None, frodo: None })
+        Ok(SecretKey { x: b[..X_LEN].try_into().unwrap(), seed: b[X_LEN..].try_into().unwrap(), sign: None, agile: None })
     }
 
     /// The encryption-only public half (x25519 || ML-KEM), without signing keys.
     pub fn enc_public(&self) -> PublicKey {
         let (_, ek) = MlKem1024::from_seed(&self.seed.into());
-        PublicKey { x: x25519(self.x, X25519_BASEPOINT_BYTES), ek: ek.to_bytes().to_vec(), verify: None, frodo: None }
+        PublicKey { x: x25519(self.x, X25519_BASEPOINT_BYTES), ek: ek.to_bytes().to_vec(), verify: None, agile: None }
     }
 
     /// A key for sealing local data (e.g. pairing records) that only this identity can open.
@@ -314,24 +388,27 @@ impl SecretKey {
 
     fn secret_bytes(&self) -> Vec<u8> {
         let (ed, dsa) = self.sign.expect("new keys always have signing keys");
-        let frodo: &[u8] = self.frodo.as_ref().map_or(&[], |f| f.as_slice());
-        [self.x.as_slice(), &self.seed, &ed, &dsa, frodo].concat()
+        let tail = self.agile.as_ref().map_or(Vec::new(), |a| a.tail());
+        [self.x.as_slice(), &self.seed, &ed, &dsa, &tail].concat()
     }
 
-    /// `b` is SECRET_LEN (normal) or ARCHIVE_SECRET_LEN (archive) bytes; callers check.
-    fn from_secret_bytes(b: &[u8]) -> Self {
-        SecretKey {
+    /// SECRET_LEN bytes, or SECRET_LEN + an agile tail (n || ids || extra seeds).
+    fn from_secret_bytes(b: &[u8]) -> Result<Self, String> {
+        if b.len() < SECRET_LEN {
+            return Err("secret key has wrong length".into());
+        }
+        Ok(SecretKey {
             x: b[..X_LEN].try_into().unwrap(),
             seed: b[X_LEN..96].try_into().unwrap(),
             sign: Some((b[96..128].try_into().unwrap(), b[128..160].try_into().unwrap())),
-            frodo: (b.len() == ARCHIVE_SECRET_LEN).then(|| b[SECRET_LEN..].try_into().unwrap()),
-        }
+            agile: if b.len() > SECRET_LEN { Some(Agile::parse(&b[SECRET_LEN..], true)?) } else { None },
+        })
     }
 
     /// Unprotected form (plain hex). Prefer `to_protected_text`.
     pub fn to_text(&self) -> String {
         let mut b = self.secret_bytes();
-        let prefix = if self.is_archive() { SEC_PREFIX_ARCHIVE } else { SEC_PREFIX };
+        let prefix = if self.agile.is_some() { SEC_PREFIX_AGILE } else { SEC_PREFIX };
         let t = format!("{prefix}{}\n", hex(&b));
         b.zeroize();
         t
@@ -375,7 +452,7 @@ impl SecretKey {
         let mut secret = opened.map_err(|_| "wrong passphrase or corrupted key file")?;
         let sk = Self::from_secret_bytes(&secret);
         secret.zeroize();
-        Ok(sk)
+        sk
     }
 
     pub fn from_text(s: &str) -> Result<Self, String> {
@@ -386,16 +463,17 @@ impl SecretKey {
         if s.starts_with(SEC_PREFIX_PROTECTED) {
             return Err("this key file is passphrase-protected".into());
         }
-        let (body, len) = match s.strip_prefix(SEC_PREFIX_ARCHIVE) {
-            Some(body) => (body, ARCHIVE_SECRET_LEN),
-            None => (s.strip_prefix(SEC_PREFIX).ok_or("not an HC640 secret key")?, SECRET_LEN),
+        let (body, agile) = match s.strip_prefix(SEC_PREFIX_AGILE) {
+            Some(body) => (body, true),
+            None => (s.strip_prefix(SEC_PREFIX).ok_or("not an HC640 secret key")?, false),
         };
         let mut b = unhex(body)?;
-        if b.len() != len {
-            return Err("secret key has wrong length".into());
-        }
         let sk = Self::from_secret_bytes(&b);
         b.zeroize();
+        let sk = sk?;
+        if sk.agile.is_some() != agile {
+            return Err("secret key has wrong length".into());
+        }
         Ok(sk)
     }
 }
@@ -403,12 +481,26 @@ impl SecretKey {
 impl PublicKey {
     /// Fingerprint of the signing keys (None for old v1 keys that can't sign).
     pub fn fingerprint(&self) -> Option<[u8; FP_LEN]> {
-        self.verify.as_ref().map(|v| fingerprint(&self.x, &self.ek, &v.ed, &v.dsa, self.frodo.as_deref()))
+        let tail = self.agile.as_ref().map(|a| a.tail());
+        self.verify.as_ref().map(|v| fingerprint(&self.x, &self.ek, &v.ed, &v.dsa, tail.as_deref()))
     }
 
-    /// True if this is an archive key (messages to it also use FrodoKEM-1344).
-    pub fn is_archive(&self) -> bool {
-        self.frodo.is_some()
+    /// The KEM set senders must use, for agile keys (None: the classic X25519 + ML-KEM key).
+    pub fn kems(&self) -> Option<&[KemId]> {
+        self.agile.as_ref().map(|a| a.ids.as_slice())
+    }
+
+    pub fn is_agile(&self) -> bool {
+        self.agile.is_some()
+    }
+
+    /// A component's public key.
+    fn component(&self, k: KemId) -> &[u8] {
+        match k {
+            KemId::X25519 => &self.x,
+            KemId::MlKem1024 => &self.ek,
+            _ => self.agile.as_ref().and_then(|a| a.part(k, false)).expect("agile key holds its components"),
+        }
     }
 
     /// Checks a signature block. Both Ed25519 and ML-DSA-65 must verify.
@@ -440,7 +532,7 @@ impl PublicKey {
     }
 
     pub fn to_text(&self) -> String {
-        let prefix = if self.is_archive() { PUB_PREFIX_ARCHIVE } else { PUB_PREFIX };
+        let prefix = if self.is_agile() { PUB_PREFIX_AGILE } else { PUB_PREFIX };
         format!("{prefix}{}\n", hex(&self.to_raw()))
     }
 
@@ -449,35 +541,38 @@ impl PublicKey {
         if OLD_PREFIXES.iter().any(|p| s.starts_with(p)) {
             return Err(OLD_KEY.into());
         }
-        if let Some(body) = s.strip_prefix(PUB_PREFIX_ARCHIVE) {
+        if let Some(body) = s.strip_prefix(PUB_PREFIX_AGILE) {
             let pk = Self::from_raw(&unhex(body)?)?;
-            return if pk.is_archive() { Ok(pk) } else { Err("archive public key has wrong length".into()) };
+            return if pk.is_agile() { Ok(pk) } else { Err("agile public key has wrong length".into()) };
         }
         let pk = Self::from_raw(&unhex(s.strip_prefix(PUB_PREFIX).ok_or("not an HC640 public key")?)?)?;
-        if pk.is_archive() {
+        if pk.is_agile() {
             return Err("public key has wrong length".into());
         }
         Ok(pk)
     }
 
-    /// Full identity public key as raw bytes: x25519 || mlkem_ek || ed25519 || mldsa [|| frodo_pk].
+    /// Full identity public key as raw bytes: x25519 || mlkem_ek || ed25519 || mldsa
+    /// [|| n || ids || extra public keys, for agile keys].
     pub fn to_raw(&self) -> Vec<u8> {
         let v = self.verify.as_ref().expect("identity keys have signing keys");
-        let frodo: &[u8] = self.frodo.as_deref().unwrap_or(&[]);
-        [self.x.as_slice(), &self.ek, &v.ed, &v.dsa, frodo].concat()
+        let tail = self.agile.as_ref().map_or(Vec::new(), |a| a.tail());
+        [self.x.as_slice(), &self.ek, &v.ed, &v.dsa, &tail].concat()
     }
 
     pub fn from_raw(b: &[u8]) -> Result<Self, String> {
         const BASE: usize = X_LEN + EK_LEN + ED_PUB_LEN + DSA_PUB_LEN;
-        if b.len() != BASE && b.len() != BASE + FRODO_PK_LEN {
+        if b.len() < BASE {
             return Err("public key has wrong length".into());
         }
         let mut pk = Self::enc_from_raw(&b[..X_LEN + EK_LEN])?;
         let o = X_LEN + EK_LEN;
         if b.len() > BASE {
-            let f = &b[BASE..];
-            FrodoEk::from_bytes(FRODO, f).map_err(|_| "invalid FrodoKEM public key")?;
-            pk.frodo = Some(f.to_vec());
+            let a = Agile::parse(&b[BASE..], false)?;
+            if let Some(f) = a.part(KemId::Frodo1344, false) {
+                FrodoEk::from_bytes(FRODO, f).map_err(|_| "invalid FrodoKEM public key")?;
+            }
+            pk.agile = Some(a);
         }
         let b = &b[..BASE];
         let v = VerifyKeys { ed: b[o..o + ED_PUB_LEN].try_into().unwrap(), dsa: b[o + ED_PUB_LEN..].to_vec() };
@@ -499,7 +594,7 @@ impl PublicKey {
         }
         let ek = b[X_LEN..].to_vec();
         EncapsulationKey::<MlKem1024>::new_from_slice(&ek).map_err(|_| "invalid ML-KEM public key")?;
-        Ok(PublicKey { x, ek, verify: None, frodo: None })
+        Ok(PublicKey { x, ek, verify: None, agile: None })
     }
 
     pub fn enc_raw(&self) -> Vec<u8> {
@@ -531,65 +626,133 @@ pub fn encapsulate(pk: &PublicKey) -> Result<(Vec<u8>, [u8; 32]), String> {
     Ok((header, combine(&ss_m, &ss_x, &ct, &eph_pub, &pk.x)))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn combine_archive(ss_m: &[u8], ss_f: &[u8], ss_x: &[u8; 32], ct_m: &[u8], ct_f: &[u8], eph_pub: &[u8; 32], recip_pub: &[u8; 32]) -> [u8; 32] {
-    debug_assert_eq!(ct_m.len(), CT_LEN);
-    debug_assert_eq!(ct_f.len(), FRODO_CT_LEN);
-    let mut m = Hmac::<Sha256>::new_from_slice(b"HC640 archive hybrid v1").unwrap();
-    for part in [ss_m, ss_f, ss_x, ct_m, ct_f, eph_pub, recip_pub] {
-        m.update(part);
+/// The generic n-KEM combiner (see module docs). `ids`, `ss` and `ct` are in ID order.
+fn combine_agile(ids: &[KemId], ss: &[Vec<u8>], ct: &[Vec<u8>], recipient: &[u8; 32]) -> [u8; 32] {
+    let mut m = Hmac::<Sha256>::new_from_slice(b"HC640 agile hybrid v1").unwrap();
+    m.update(&[ids.len() as u8]);
+    m.update(&ids.iter().map(|&k| k as u8).collect::<Vec<_>>());
+    for s in ss {
+        m.update(s);
     }
+    for c in ct {
+        m.update(c);
+    }
+    m.update(recipient);
     m.finalize().into_bytes().into()
 }
 
-/// Archive encapsulation (recipient must be an archive key). Returns (wire header, master key).
-pub fn encapsulate_archive(pk: &PublicKey) -> Result<(Vec<u8>, [u8; 32]), String> {
-    let f = pk.frodo.as_ref().ok_or("not an archive key")?;
-    let mut header = Vec::with_capacity(ARCHIVE_HEADER_LEN);
-    let eph: [u8; 32] = random();
-    let eph_pub = x25519(eph, X25519_BASEPOINT_BYTES);
-    let ss_x = x25519(eph, pk.x);
-    if ss_x == [0u8; 32] {
-        return Err("recipient X25519 key is invalid (low-order point)".into());
+/// R = SHA-256("HC640 agile recipient v1" || pk_1 || .. || pk_n)
+fn agile_recipient<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"HC640 agile recipient v1");
+    for p in parts {
+        h.update(p);
     }
-    let ek = EncapsulationKey::<MlKem1024>::new_from_slice(&pk.ek).map_err(|_| "invalid ML-KEM public key")?;
-    let (ct_m, ss_m) = ek.encapsulate();
-    let fek = FrodoEk::from_bytes(FRODO, f).map_err(|_| "invalid FrodoKEM public key")?;
-    let p = FRODO.params();
-    let mut mu = vec![0u8; p.message_length];
-    let mut salt = vec![0u8; p.salt_length];
-    getrandom::getrandom(&mut mu).map_err(|e| e.to_string())?;
-    getrandom::getrandom(&mut salt).map_err(|e| e.to_string())?;
-    let (ct_f, ss_f) = FRODO.encapsulate(&fek, &mu, &salt).map_err(|_| "FrodoKEM encapsulation failed")?;
-    mu.zeroize();
-    header.extend_from_slice(&eph_pub);
-    header.extend_from_slice(&ct_m);
-    header.extend_from_slice(ct_f.value());
-    let master = combine_archive(&ss_m, ss_f.value(), &ss_x, &ct_m, ct_f.value(), &eph_pub, &pk.x);
+    h.finalize().into()
+}
+
+/// Encapsulates to an agile key with exactly its KEM set. Returns (wire header, master key).
+pub fn encapsulate_agile(pk: &PublicKey) -> Result<(Vec<u8>, [u8; 32]), String> {
+    let ids = pk.kems().ok_or("not an agile key")?.to_vec();
+    let (mut ss, mut ct) = (Vec::new(), Vec::new());
+    for &k in &ids {
+        let (c, s) = match k {
+            KemId::X25519 => {
+                let mut eph: [u8; 32] = random();
+                let s = x25519(eph, pk.x);
+                let c = x25519(eph, X25519_BASEPOINT_BYTES);
+                eph.zeroize();
+                if s == [0u8; 32] {
+                    return Err("recipient X25519 key is invalid (low-order point)".into());
+                }
+                (c.to_vec(), s.to_vec())
+            }
+            KemId::MlKem1024 => {
+                let ek = EncapsulationKey::<MlKem1024>::new_from_slice(&pk.ek).map_err(|_| "invalid ML-KEM public key")?;
+                let (c, s) = ek.encapsulate();
+                (c.to_vec(), s.to_vec())
+            }
+            KemId::Frodo1344 => {
+                let fek = FrodoEk::from_bytes(FRODO, pk.component(k)).map_err(|_| "invalid FrodoKEM public key")?;
+                let p = FRODO.params();
+                let mut mu = vec![0u8; p.message_length];
+                let mut salt = vec![0u8; p.salt_length];
+                getrandom::getrandom(&mut mu).map_err(|e| e.to_string())?;
+                getrandom::getrandom(&mut salt).map_err(|e| e.to_string())?;
+                let (c, s) = FRODO.encapsulate(&fek, &mu, &salt).map_err(|_| "FrodoKEM encapsulation failed")?;
+                mu.zeroize();
+                (c.value().to_vec(), s.value().to_vec())
+            }
+        };
+        debug_assert_eq!(c.len(), k.ct_len());
+        ct.push(c);
+        ss.push(s);
+    }
+    let master = combine_agile(&ids, &ss, &ct, &agile_recipient(ids.iter().map(|&k| pk.component(k))));
+    ss.iter_mut().for_each(|s| s.zeroize());
+    let mut header = vec![ids.len() as u8];
+    header.extend(ids.iter().map(|&k| k as u8));
+    ct.iter().for_each(|c| header.extend_from_slice(c));
     Ok((header, master))
 }
 
-/// Archive decapsulation. As with ML-KEM, a tampered FrodoKEM ciphertext yields a pseudorandom
-/// secret (implicit rejection) and the message then fails authentication.
-pub fn decapsulate_archive(sk: &SecretKey, header: &[u8]) -> Result<[u8; 32], String> {
-    let seed = sk.frodo.as_ref().ok_or("this message was sent to an archive key; this key has no FrodoKEM part")?;
-    if header.len() != ARCHIVE_HEADER_LEN {
+/// Length of an agile header from its first bytes: Ok(Ok(total)), or Ok(Err(n)) when at least
+/// n bytes are needed to tell. Unknown or reserved IDs and bad sets are errors.
+pub fn agile_header_len(have: &[u8]) -> Result<Result<usize, usize>, String> {
+    let Some(&n) = have.first() else { return Ok(Err(1)) };
+    let n = n as usize;
+    if !(2..=kem::MAX_COMPONENTS).contains(&n) {
+        return Err("corrupt key-exchange header".into());
+    }
+    let Some(raw) = have.get(1..1 + n) else { return Ok(Err(1 + n)) };
+    let ids = raw.iter().map(|&b| KemId::from_byte(b)).collect::<Result<Vec<_>, _>>()?;
+    kem::check_set(&ids)?;
+    Ok(Ok(1 + n + ids.iter().map(|k| k.ct_len()).sum::<usize>()))
+}
+
+/// Decapsulates an agile header. The message's KEM set must equal this key's. As with ML-KEM, a
+/// tampered ML-KEM or FrodoKEM ciphertext yields a pseudorandom secret (implicit rejection) and
+/// the message then fails authentication.
+pub fn decapsulate_agile(sk: &SecretKey, header: &[u8]) -> Result<[u8; 32], String> {
+    let mine = sk.kems().ok_or("this message was sent to an agile key; this key is a classic X25519 + ML-KEM key")?.to_vec();
+    if agile_header_len(header)? != Ok(header.len()) {
         return Err("message too short".into());
     }
-    let eph_pub: [u8; 32] = header[..X_LEN].try_into().unwrap();
-    let ss_x = x25519(sk.x, eph_pub);
-    if ss_x == [0u8; 32] {
-        return Err("invalid ephemeral key in message".into());
+    let ids: Vec<KemId> = header[1..1 + header[0] as usize].iter().map(|&b| KemId::from_byte(b).unwrap()).collect();
+    if ids != mine {
+        return Err(format!("message uses {}, but this key is {}", kem::set_name(&ids), kem::set_name(&mine)));
     }
-    let (dk, _) = MlKem1024::from_seed(&sk.seed.into());
-    let ct_m = &header[X_LEN..HEADER_LEN];
-    let ss_m = dk.decapsulate_slice(ct_m).map_err(|_| "bad ML-KEM ciphertext length")?;
-    let ct_f = &header[HEADER_LEN..];
-    let (_, fdk) = frodo_keypair(seed);
-    let ct = FrodoCt::from_bytes(FRODO, ct_f).map_err(|_| "bad FrodoKEM ciphertext length")?;
-    let ss_f = FRODO.decapsulate_shared_secret(&fdk, &ct).map_err(|_| "FrodoKEM decapsulation failed")?;
-    let recip_pub = x25519(sk.x, X25519_BASEPOINT_BYTES);
-    Ok(combine_archive(&ss_m, ss_f.value(), &ss_x, ct_m, ct_f, &eph_pub, &recip_pub))
+    let (mut ss, mut ct, mut pks) = (Vec::new(), Vec::new(), Vec::new());
+    let mut o = 1 + ids.len();
+    for &k in &ids {
+        let c = &header[o..o + k.ct_len()];
+        o += k.ct_len();
+        let (s, p) = match k {
+            KemId::X25519 => {
+                let s = x25519(sk.x, c.try_into().unwrap());
+                if s == [0u8; 32] {
+                    return Err("invalid ephemeral key in message".into());
+                }
+                (s.to_vec(), x25519(sk.x, X25519_BASEPOINT_BYTES).to_vec())
+            }
+            KemId::MlKem1024 => {
+                let (dk, ek) = MlKem1024::from_seed(&sk.seed.into());
+                (dk.decapsulate_slice(c).map_err(|_| "bad ML-KEM ciphertext length")?.to_vec(), ek.to_bytes().to_vec())
+            }
+            KemId::Frodo1344 => {
+                let (fek, fdk) = frodo_keypair(&sk.frodo_seed().ok_or("agile key is missing its FrodoKEM seed")?);
+                let fct = FrodoCt::from_bytes(FRODO, c).map_err(|_| "bad FrodoKEM ciphertext length")?;
+                let s = FRODO.decapsulate_shared_secret(&fdk, &fct).map_err(|_| "FrodoKEM decapsulation failed")?;
+                (s.value().to_vec(), fek.value().to_vec())
+            }
+        };
+        ss.push(s);
+        ct.push(c.to_vec());
+        pks.push(p);
+    }
+    let master = combine_agile(&ids, &ss, &ct, &agile_recipient(pks.iter().map(Vec::as_slice)));
+    ss.iter_mut().for_each(|s| s.zeroize());
+    Ok(master)
 }
 
 pub fn decapsulate(sk: &SecretKey, header: &[u8]) -> Result<[u8; 32], String> {
@@ -625,66 +788,123 @@ mod tests {
         assert_eq!(p.claimed_nist_level, 5);
     }
 
+    fn agile_sets() -> Vec<Vec<KemId>> {
+        use KemId::*;
+        vec![
+            vec![X25519, MlKem1024],             // same math as a classic key, agile format
+            vec![X25519, MlKem1024, Frodo1344], // the archive preset
+            vec![X25519, Frodo1344],             // ML-KEM swapped out
+            vec![MlKem1024, Frodo1344],          // classical swapped out
+        ]
+    }
+
     #[test]
-    fn archive_roundtrip_text_and_protected() {
-        let sk = SecretKey::generate_archive();
-        assert!(sk.is_archive());
-        let pk = PublicKey::from_text(&sk.public().to_text()).unwrap();
-        assert!(pk.is_archive());
-        assert!(sk.public().to_text().starts_with(PUB_PREFIX_ARCHIVE));
-        let (hdr, master) = encapsulate_archive(&pk).unwrap();
-        assert_eq!(hdr.len(), ARCHIVE_HEADER_LEN);
-        assert_eq!(decapsulate_archive(&sk, &hdr).unwrap(), master);
-        // Secret key survives both file forms.
-        let plain = SecretKey::from_text(&sk.to_text()).unwrap();
-        assert_eq!(decapsulate_archive(&plain, &hdr).unwrap(), master);
+    fn agile_roundtrip_every_set_text_and_protected() {
         let kdf = crate::format::KdfParams { m_cost_kib: MIN_KEYFILE_M_KIB, t_cost: MIN_KEYFILE_T, lanes: 1 };
-        let prot = SecretKey::from_protected_text(&sk.to_protected_text(b"pw", kdf).unwrap(), b"pw").unwrap();
-        assert!(prot.is_archive());
-        assert_eq!(decapsulate_archive(&prot, &hdr).unwrap(), master);
-        // Signing still works and the archive fingerprint covers the FrodoKEM key.
-        let sig = sk.sign(b"psalm 23").unwrap();
-        pk.verify(b"psalm 23", &sig).unwrap();
+        for ids in agile_sets() {
+            let sk = SecretKey::generate_agile(&ids).unwrap();
+            let pk = PublicKey::from_text(&sk.public().to_text()).unwrap();
+            assert!(sk.public().to_text().starts_with(PUB_PREFIX_AGILE));
+            assert_eq!(pk.kems().unwrap(), ids.as_slice());
+            let (hdr, master) = encapsulate_agile(&pk).unwrap();
+            assert_eq!(hdr.len(), 1 + ids.len() + ids.iter().map(|k| k.ct_len()).sum::<usize>());
+            assert_eq!(agile_header_len(&hdr).unwrap(), Ok(hdr.len()));
+            assert_eq!(decapsulate_agile(&sk, &hdr).unwrap(), master);
+            // Secret key survives both file forms.
+            let plain = SecretKey::from_text(&sk.to_text()).unwrap();
+            assert_eq!(decapsulate_agile(&plain, &hdr).unwrap(), master);
+            let prot = SecretKey::from_protected_text(&sk.to_protected_text(b"pw", kdf).unwrap(), b"pw").unwrap();
+            assert_eq!(decapsulate_agile(&prot, &hdr).unwrap(), master);
+            // Signing is unchanged.
+            pk.verify(b"psalm 23", &sk.sign(b"psalm 23").unwrap()).unwrap();
+        }
     }
 
     #[test]
-    fn archive_fingerprint_covers_frodo_key() {
+    fn agile_fingerprint_covers_the_set_and_components() {
         let sk = SecretKey::generate_archive();
-        let mut raw = sk.public().to_raw();
+        let raw = sk.public().to_raw();
         let fp = PublicKey::from_raw(&raw).unwrap().fingerprint().unwrap();
-        // Swap in another archive key's FrodoKEM half: still loads, different fingerprint.
-        let other = SecretKey::generate_archive().public().to_raw();
         let n = raw.len();
-        raw[n - FRODO_PK_LEN..].copy_from_slice(&other[n - FRODO_PK_LEN..]);
-        assert_ne!(PublicKey::from_raw(&raw).unwrap().fingerprint().unwrap(), fp);
-        // Stripping the FrodoKEM key (a downgrade) changes the fingerprint too.
-        let stripped = PublicKey::from_raw(&raw[..n - FRODO_PK_LEN]).unwrap();
-        assert!(!stripped.is_archive());
+        // Another key's FrodoKEM half: still loads, different fingerprint.
+        let other = SecretKey::generate_archive().public().to_raw();
+        let mut swapped = raw.clone();
+        swapped[n - FRODO_PK_LEN..].copy_from_slice(&other[n - FRODO_PK_LEN..]);
+        assert_ne!(PublicKey::from_raw(&swapped).unwrap().fingerprint().unwrap(), fp);
+        // Stripping the agile tail (a downgrade to the classic key) changes the fingerprint.
+        let base = n - FRODO_PK_LEN - 4;
+        let stripped = PublicKey::from_raw(&raw[..base]).unwrap();
+        assert!(!stripped.is_agile());
         assert_ne!(stripped.fingerprint().unwrap(), fp);
+        // Dropping FrodoKEM from the set (n=2, ids 1,2, no extra) also changes it.
+        let mut fewer = raw[..base].to_vec();
+        fewer.extend_from_slice(&[2, 1, 2]);
+        assert_ne!(PublicKey::from_raw(&fewer).unwrap().fingerprint().unwrap(), fp);
     }
 
     #[test]
-    fn archive_prefixes_cannot_be_mixed() {
+    fn agile_keys_reject_bad_sets_and_lengths() {
+        let raw = SecretKey::generate_agile(&[KemId::X25519, KemId::MlKem1024]).unwrap().public().to_raw();
+        let base = raw.len() - 3;
+        for tail in [&[1u8, 2][..], &[2, 2, 1], &[2, 1, 1], &[1, 1], &[2, 1, 4], &[2, 1, 9], &[2, 1, 3], &[9]] {
+            let mut b = raw[..base].to_vec();
+            b.extend_from_slice(tail);
+            assert!(PublicKey::from_raw(&b).is_err(), "tail {tail:?} accepted");
+        }
+        // Classic and agile prefixes can't be swapped.
         let sk = SecretKey::generate_archive();
-        let t = sk.public().to_text().replace(PUB_PREFIX_ARCHIVE, PUB_PREFIX);
-        assert!(PublicKey::from_text(&t).is_err());
-        let normal = SecretKey::generate().public().to_text().replace(PUB_PREFIX, PUB_PREFIX_ARCHIVE);
-        assert!(PublicKey::from_text(&normal).is_err());
+        assert!(PublicKey::from_text(&sk.public().to_text().replace(PUB_PREFIX_AGILE, PUB_PREFIX)).is_err());
+        assert!(PublicKey::from_text(&SecretKey::generate().public().to_text().replace(PUB_PREFIX, PUB_PREFIX_AGILE)).is_err());
+        assert!(SecretKey::from_text(&sk.to_text().replace(SEC_PREFIX_AGILE, SEC_PREFIX)).is_err());
+        assert!(SecretKey::generate_agile(&[KemId::X25519]).is_err());
     }
 
     #[test]
-    fn archive_every_component_is_bound() {
+    fn agile_every_byte_of_every_component_is_bound() {
         let sk = SecretKey::generate_archive();
-        let (hdr, master) = encapsulate_archive(&sk.public()).unwrap();
-        // One flipped bit in each part of the header: X25519, ML-KEM ct, FrodoKEM ct (start, end).
-        for at in [0, X_LEN + 7, HEADER_LEN + 3, ARCHIVE_HEADER_LEN - 1] {
+        let (hdr, master) = encapsulate_agile(&sk.public()).unwrap();
+        // A flipped bit in each ciphertext (X25519, ML-KEM, FrodoKEM start and end).
+        for at in [4, 4 + 31, 4 + X_LEN + 7, 4 + X_LEN + CT_LEN + 3, hdr.len() - 1] {
             let mut h = hdr.clone();
             h[at] ^= 1;
-            assert_ne!(decapsulate_archive(&sk, &h).ok(), Some(master), "flip at {at} not detected");
+            assert_ne!(decapsulate_agile(&sk, &h).ok(), Some(master), "flip at {at} not detected");
         }
-        // A normal key can't open it, and a short header is refused.
-        assert!(decapsulate_archive(&SecretKey::generate(), &hdr).is_err());
-        assert!(decapsulate_archive(&sk, &hdr[..HEADER_LEN]).is_err());
+        // Relabelling the set or truncating is refused before any decapsulation.
+        let mut h = hdr.clone();
+        h[3] = 2;
+        assert!(decapsulate_agile(&sk, &h).is_err());
+        assert!(decapsulate_agile(&sk, &hdr[..hdr.len() - 1]).is_err());
+        // A different key, or a classic one, can't open it.
+        assert!(decapsulate_agile(&SecretKey::generate(), &hdr).is_err());
+        assert_ne!(decapsulate_agile(&SecretKey::generate_archive(), &hdr).ok(), Some(master));
+        // A message for another set names both sets.
+        let other = SecretKey::generate_agile(&[KemId::X25519, KemId::Frodo1344]).unwrap();
+        let (h2, _) = encapsulate_agile(&other.public()).unwrap();
+        assert!(decapsulate_agile(&sk, &h2).unwrap_err().contains("x25519 + frodo1344"));
+    }
+
+    /// Pins the n-KEM combiner; expected values computed independently with Python's hmac/hashlib.
+    #[test]
+    fn agile_combiner_known_answer() {
+        use KemId::*;
+        let ids = [X25519, MlKem1024, Frodo1344];
+        let ss = vec![vec![0x11; 32], vec![0x22; 32], vec![0x33; 32]];
+        let ct = vec![vec![0xA1; 32], vec![0xA2; CT_LEN], vec![0xA3; FRODO_CT_LEN]];
+        let (p1, p2, p3) = (vec![0xB1; 32], vec![0xB2; EK_LEN], vec![0xB3; FRODO_PK_LEN]);
+        let r = agile_recipient([p1.as_slice(), &p2, &p3]);
+        assert_eq!(hex(&r), "f2cd758a8d3ef88b00eade3d5d072cf8df56ff4b46e564482afdf117e6c76557");
+        assert_eq!(hex(&combine_agile(&ids, &ss, &ct, &r)), "e36326b098cfec40967d5cd8097358a455da862f43f42d588e1045713a5f3b4e");
+    }
+
+    #[test]
+    fn agile_header_len_asks_for_bytes_in_order() {
+        let sk = SecretKey::generate_agile(&[KemId::X25519, KemId::Frodo1344]).unwrap();
+        let (hdr, _) = encapsulate_agile(&sk.public()).unwrap();
+        assert_eq!(agile_header_len(&[]).unwrap(), Err(1));
+        assert_eq!(agile_header_len(&hdr[..1]).unwrap(), Err(3));
+        assert_eq!(agile_header_len(&hdr[..3]).unwrap(), Ok(hdr.len()));
+        assert!(agile_header_len(&[1]).is_err() && agile_header_len(&[9]).is_err());
+        assert!(agile_header_len(&[2, 1, 4]).unwrap_err().contains("FIPS 207"));
     }
 
     #[test]
@@ -761,8 +981,8 @@ mod tests {
     fn fingerprint_covers_encryption_keys() {
         let a = SecretKey::generate().public();
         let b = SecretKey::generate().public();
-        let swapped_x = PublicKey { x: b.x, ek: a.ek.clone(), verify: Some(VerifyKeys { ed: a.verify.as_ref().unwrap().ed, dsa: a.verify.as_ref().unwrap().dsa.clone() }), frodo: None };
-        let swapped_ek = PublicKey { x: a.x, ek: b.ek.clone(), verify: Some(VerifyKeys { ed: a.verify.as_ref().unwrap().ed, dsa: a.verify.as_ref().unwrap().dsa.clone() }), frodo: None };
+        let swapped_x = PublicKey { x: b.x, ek: a.ek.clone(), verify: Some(VerifyKeys { ed: a.verify.as_ref().unwrap().ed, dsa: a.verify.as_ref().unwrap().dsa.clone() }), agile: None };
+        let swapped_ek = PublicKey { x: a.x, ek: b.ek.clone(), verify: Some(VerifyKeys { ed: a.verify.as_ref().unwrap().ed, dsa: a.verify.as_ref().unwrap().dsa.clone() }), agile: None };
         assert_ne!(a.fingerprint(), swapped_x.fingerprint());
         assert_ne!(a.fingerprint(), swapped_ek.fingerprint());
     }

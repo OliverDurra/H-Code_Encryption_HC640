@@ -8,6 +8,7 @@ pub mod cipher;
 pub mod epoch;
 pub mod format;
 pub mod glyph;
+pub mod kem;
 pub mod pairing;
 pub mod pq;
 pub mod stream;

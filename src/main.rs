@@ -16,8 +16,11 @@ USAGE:
   hc640 keygen                          print a random 256-bit key (64 hex chars)
   hc640 pq-keygen NAME [--unprotected]  make a post-quantum key pair: NAME.pub (share) + NAME.sec (keep);
                                         NAME.sec is passphrase-protected unless --unprotected;
-                                        --archive adds FrodoKEM-1344 (plain LWE) as a third KEM:
-                                        for long-term stored data; ~21.7 KB more per message
+                                        --kems LIST makes an agile key: senders must use exactly
+                                        these key exchanges, all combined (x25519, mlkem1024,
+                                        frodo1344; 2+, one post-quantum), e.g. --kems x25519,frodo1344
+                                        --archive = --kems x25519,mlkem1024,frodo1344 (~21.7 KB more
+                                        per message; for long-term stored data)
   hc640 protect FILE.sec                passphrase-protect an existing unprotected key file in place
   hc640 fingerprint FILE.pub [--long]  show a key's glyph fingerprint + words to read aloud
                                         (--long: 12 glyphs, plus the full hex)
@@ -351,7 +354,7 @@ fn main() {
     // Needed before key files are loaded, so read it first.
     let pass_file: Option<String> = args.windows(2).find(|w| w[0] == "--key-passphrase-file").map(|w| w[1].clone());
     let mut unprotected = false;
-    let mut archive = false;
+    let mut kems: Option<Vec<hc640::kem::KemId>> = None;
     let mut long = false;
     let mut answer: Option<String> = None;
     let mut src = None;
@@ -421,7 +424,11 @@ fn main() {
                 None
             }
             "--archive" => {
-                archive = true;
+                kems = Some(vec![hc640::kem::KemId::X25519, hc640::kem::KemId::MlKem1024, hc640::kem::KemId::Frodo1344]);
+                None
+            }
+            "--kems" => {
+                kems = Some(hc640::kem::parse_set(&val()).unwrap_or_else(|e| die(&e)));
                 None
             }
             "--long" => {
@@ -533,7 +540,10 @@ fn main() {
                     die(&format!("{p} already exists; not overwriting"));
                 }
             }
-            let sk = if archive { pq::SecretKey::generate_archive() } else { pq::SecretKey::generate() };
+            let sk = match &kems {
+                Some(ids) => pq::SecretKey::generate_agile(ids).unwrap_or_else(|e| die(&e)),
+                None => pq::SecretKey::generate(),
+            };
             let text = if unprotected {
                 eprintln!("hc640: warning: writing {sec_path} WITHOUT a passphrase (--unprotected)");
                 sk.to_text()
@@ -543,7 +553,7 @@ fn main() {
             };
             write_secret_file(&sec_path, &text);
             std::fs::write(&pub_path, sk.public().to_text()).unwrap_or_else(|e| die(&format!("{pub_path}: {e}")));
-            eprintln!("wrote {pub_path} (share this) and {sec_path} (keep private){}", if archive { "; archive key: ML-KEM-1024 + FrodoKEM-1344 + X25519" } else { "" });
+            eprintln!("wrote {pub_path} (share this) and {sec_path} (keep private){}", kems.as_deref().map(|k| format!("; agile key: {}", hc640::kem::set_name(k))).unwrap_or_default());
             eprintln!("fingerprint: {}", pq::fingerprint_glyphs(&sk.public().fingerprint().unwrap()));
         }
         "protect" => {

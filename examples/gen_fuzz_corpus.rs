@@ -15,6 +15,8 @@ fn main() {
     let key = [0x42u8; 32];
     let alice = pq::SecretKey::generate();
     let bob = pq::SecretKey::generate();
+    // An agile key (X25519 + ML-KEM in the agile format): small enough for the fuzz length limits.
+    let carol = pq::SecretKey::generate_agile(&[hc640::kem::KemId::X25519, hc640::kem::KemId::MlKem1024]).unwrap();
     let n = [1u8; 24];
     let s = [2u8; 16];
     let msgs = vec![
@@ -24,6 +26,7 @@ fn main() {
         ("password", format::seal(Secret::Password(b"pw"), &n, &s, fast, b"pw msg").unwrap()),
         ("pq", format::seal(Secret::Recipient(&bob.public()), &n, &s, fast, b"pq").unwrap()),
         ("multi3", format::seal(Secret::Recipients(&[alice.public(), bob.public(), pq::SecretKey::generate().public()]), &n, &s, fast, b"m").unwrap()),
+        ("agile", format::seal(Secret::Recipient(&carol.public()), &n, &s, fast, b"agile").unwrap()),
         ("pq_signed", format::seal_signed(Secret::Recipient(&bob.public()), &n, &s, fast, b"signed", Some(&alice)).unwrap()),
     ];
     for (name, syms) in &msgs {
@@ -35,7 +38,9 @@ fn main() {
     }
     put("public_key", "alice", alice.public().to_text().as_bytes());
     put("public_key", "bob", bob.public().to_text().as_bytes());
+    put("public_key", "carol_agile", carol.public().to_text().as_bytes());
     put("secret_key", "plain", alice.to_text().as_bytes());
+    put("secret_key", "agile", carol.to_text().as_bytes());
     put("secret_key", "protected", alice.to_protected_text(b"passphrase", fast).unwrap().as_bytes());
     let fa = alice.public().fingerprint().unwrap();
     let fb = bob.public().fingerprint().unwrap();

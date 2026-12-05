@@ -29,8 +29,8 @@
 //!            wrap_key_i = HMAC-SHA256(hybrid secret_i, "HC640 multi wrap v1" || file_id || count || i)
 //!   kdf = 4  forward-secret: to the recipient's short-lived epoch key: epoch_id (16) || eph_x25519 (32)
 //!            || mlkem_ct (1568). Unreadable once the recipient deletes that epoch's secret.
-//!   kdf = 5  archive public key (ML-KEM-1024 + FrodoKEM-1344 + X25519): eph_x25519 (32)
-//!            || mlkem_ct (1568) || frodo_ct (21696). Used automatically for an archive key.
+//!   kdf = 5  agile public key (any KEM set from kem.rs, see pq.rs): n (1) || ids (n) || ct_1 .. ct_n.
+//!            Used automatically for an agile key; the set must match the recipient key's.
 //!
 //! Encryption: the chosen suite (see `suite.rs`), with the header (everything before the
 //! ciphertext, including KDF params, nonce and suite byte) as associated data. Every tag is
@@ -63,7 +63,7 @@ const KDF_ARGON2ID: u8 = 1;
 const KDF_HYBRID_PQ: u8 = 2;
 const KDF_MULTI: u8 = 3;
 const KDF_EPOCH: u8 = 4;
-const KDF_ARCHIVE: u8 = 5;
+const KDF_AGILE: u8 = 5;
 pub const MAX_RECIPIENTS: usize = 64;
 const STANZA_LEN: usize = pq::HEADER_LEN + 32 + 2 * TAG;
 const ARGON_PARAMS_LEN: usize = 4 + 4 + 1 + SALT;
@@ -235,9 +235,9 @@ pub(crate) fn kdf_block(secret: Secret, salt: &[u8; SALT], kdf: KdfParams) -> Re
             b.extend_from_slice(salt);
             password_to_key(pw, salt, kdf)?
         }
-        Secret::Recipient(pk) if pk.is_archive() => {
-            b.push(KDF_ARCHIVE);
-            let (header, master) = pq::encapsulate_archive(pk)?;
+        Secret::Recipient(pk) if pk.is_agile() => {
+            b.push(KDF_AGILE);
+            let (header, master) = pq::encapsulate_agile(pk)?;
             b.extend_from_slice(&header);
             master
         }
@@ -258,9 +258,9 @@ pub(crate) fn kdf_block(secret: Secret, salt: &[u8; SALT], kdf: KdfParams) -> Re
             if pks.is_empty() || pks.len() > MAX_RECIPIENTS {
                 return Err(format!("between 1 and {MAX_RECIPIENTS} recipients"));
             }
-            // Refuse rather than silently drop the FrodoKEM layer an archive key asked for.
-            if pks.iter().any(|pk| pk.is_archive()) {
-                return Err("archive keys can't be combined with other recipients yet; send to each archive key separately".into());
+            // Refuse rather than silently drop the algorithms an agile key asked for.
+            if pks.iter().any(|pk| pk.is_agile()) {
+                return Err("agile (and archive) keys can't be combined with other recipients yet; send to each separately".into());
             }
             let count = pks.len() as u8;
             let mut file_id = [0u8; 16];
@@ -287,7 +287,7 @@ pub(crate) fn kdf_block(secret: Secret, salt: &[u8; SALT], kdf: KdfParams) -> Re
 /// Multi-recipient: try every candidate key on every stanza. (Which one matched can leak via timing.)
 fn open_multi(params: &[u8], keys: &[&pq::SecretKey]) -> Result<[u8; KEY], String> {
     let count = *params.first().ok_or("message too short")?;
-    let need = kdf_params_len(KDF_MULTI, Some(count)).ok_or("bad recipient count")?;
+    let need = kdf_params_len(KDF_MULTI, params)?;
     let p = params.get(..need).ok_or("message too short")?;
     let file_id: [u8; 16] = p[1..17].try_into().unwrap();
     for (i, st) in p[17..].as_chunks::<STANZA_LEN>().0.iter().enumerate() {
@@ -314,23 +314,28 @@ fn stanza_aad(file_id: &[u8; 16], count: u8, i: u8) -> Vec<u8> {
     [b"HC640 stanza v1".as_slice(), file_id, &[count, i]].concat()
 }
 
-/// Length of the params that follow a kdf byte, or None if unknown. For multi-recipient
-/// messages the length depends on the next byte (the recipient count), passed as `next`.
-pub(crate) fn kdf_params_len(kdf_byte: u8, next: Option<u8>) -> Option<usize> {
-    match kdf_byte {
-        KDF_RAW => Some(0),
-        KDF_ARGON2ID => Some(ARGON_PARAMS_LEN),
-        KDF_HYBRID_PQ => Some(pq::HEADER_LEN),
-        KDF_MULTI => next.filter(|&c| c >= 1 && c as usize <= MAX_RECIPIENTS).map(|c| 1 + 16 + c as usize * STANZA_LEN),
-        KDF_EPOCH => Some(16 + pq::HEADER_LEN),
-        KDF_ARCHIVE => Some(pq::ARCHIVE_HEADER_LEN),
-        _ => None,
-    }
+/// Length of the params that follow a kdf byte, given the params bytes seen so far (`have`, may
+/// be partial): Ok(Ok(total)), or Ok(Err(n)) when at least n bytes are needed to tell. Multi-
+/// recipient and agile headers announce their own length in their first bytes.
+pub(crate) fn kdf_params_need(kdf_byte: u8, have: &[u8]) -> Result<Result<usize, usize>, String> {
+    Ok(Ok(match kdf_byte {
+        KDF_RAW => 0,
+        KDF_ARGON2ID => ARGON_PARAMS_LEN,
+        KDF_HYBRID_PQ => pq::HEADER_LEN,
+        KDF_MULTI => match have.first() {
+            None => return Ok(Err(1)),
+            Some(&c) if c >= 1 && c as usize <= MAX_RECIPIENTS => 1 + 16 + c as usize * STANZA_LEN,
+            Some(_) => return Err("bad recipient count".into()),
+        },
+        KDF_EPOCH => 16 + pq::HEADER_LEN,
+        KDF_AGILE => return pq::agile_header_len(have),
+        _ => return Err(format!("unknown key type {kdf_byte}")),
+    }))
 }
 
-/// True if the kdf byte needs its next byte to know its length.
-pub(crate) fn kdf_is_multi(kdf_byte: u8) -> bool {
-    kdf_byte == KDF_MULTI
+/// As `kdf_params_need`, for a complete buffer.
+pub(crate) fn kdf_params_len(kdf_byte: u8, rest: &[u8]) -> Result<usize, String> {
+    kdf_params_need(kdf_byte, rest)?.map_err(|_| "message too short".to_string())
 }
 
 /// Recover the master key from a kdf block (kdf byte followed by its params).
@@ -368,13 +373,11 @@ pub(crate) fn kdf_open(block: &[u8], secret: Secret) -> Result<[u8; KEY], String
             )?;
             pq::decapsulate(&held.key, &p[16..])
         }
-        (KDF_ARCHIVE, Secret::Identity(sk) | Secret::Keyring(sk, _)) => {
-            pq::decapsulate_archive(sk, params.get(..pq::ARCHIVE_HEADER_LEN).ok_or("message too short")?)
-        }
+        (KDF_AGILE, Secret::Identity(sk) | Secret::Keyring(sk, _)) => pq::decapsulate_agile(sk, &params[..kdf_params_len(KDF_AGILE, params)?]),
         (KDF_EPOCH, Secret::Identity(_)) => Err("this message was sent to an epoch key; decrypt with --identity (HC640 loads your epoch keys)".into()),
         (KDF_RAW, _) => Err("this message was encrypted with a key; use --key".into()),
         (KDF_ARGON2ID, _) => Err("this message was encrypted with a password; use --password".into()),
-        (KDF_HYBRID_PQ | KDF_MULTI | KDF_EPOCH | KDF_ARCHIVE, _) => Err("this message was encrypted to a public key; use --identity".into()),
+        (KDF_HYBRID_PQ | KDF_MULTI | KDF_EPOCH | KDF_AGILE, _) => Err("this message was encrypted to a public key; use --identity".into()),
         (k, _) => Err(format!("unknown key type {k}")),
     }
 }
@@ -432,7 +435,7 @@ pub fn kind_of_kdf_byte(b: u8) -> Option<KeyKind> {
     match b {
         KDF_RAW => Some(KeyKind::Key),
         KDF_ARGON2ID => Some(KeyKind::Password),
-        KDF_HYBRID_PQ | KDF_MULTI | KDF_EPOCH | KDF_ARCHIVE => Some(KeyKind::PublicKey),
+        KDF_HYBRID_PQ | KDF_MULTI | KDF_EPOCH | KDF_AGILE => Some(KeyKind::PublicKey),
         _ => None,
     }
 }
@@ -442,7 +445,7 @@ pub fn key_kind(syms: &[Symbol]) -> Result<KeyKind, String> {
     match msg.get(..2) {
         Some([VERSION, KDF_RAW]) => Ok(KeyKind::Key),
         Some([VERSION, KDF_ARGON2ID]) => Ok(KeyKind::Password),
-        Some([VERSION, KDF_HYBRID_PQ | KDF_MULTI | KDF_EPOCH | KDF_ARCHIVE]) => Ok(KeyKind::PublicKey),
+        Some([VERSION, KDF_HYBRID_PQ | KDF_MULTI | KDF_EPOCH | KDF_AGILE]) => Ok(KeyKind::PublicKey),
         Some([VERSION, k]) => Err(format!("unknown key type {k}")),
         Some([v, _]) => Err(format!("unsupported HC640 version {v} (expected {VERSION})")),
         _ => Err("message too short".into()),
@@ -473,7 +476,7 @@ pub fn open_plane(secret: Secret, syms: &[Symbol], from: Option<&pq::PublicKey>,
     if msg[0] != VERSION {
         return Err(format!("unsupported HC640 version {} (expected {VERSION}){}", msg[0], if msg[0] < VERSION { "; it was made by an older HC640 and can't be opened by this version" } else { "" }));
     }
-    let header = 2 + kdf_params_len(msg[1], msg.get(2).copied()).ok_or_else(|| format!("unknown key type {}", msg[1]))?;
+    let header = 2 + kdf_params_len(msg[1], &msg[2..])?;
     let master = kdf_open(msg.get(1..header).ok_or("message too short")?, secret)?;
     if msg.len() < header + NONCE + 2 + TAG {
         return Err("message too short".into());
@@ -739,7 +742,7 @@ mod tests {
         let forge = |syms: &[Symbol]| {
             // Bob recovers the file key from his stanza and re-encrypts new content, same header.
             let raw = glyph::symbols_to_bytes(syms).unwrap();
-            let hl = 2 + kdf_params_len(raw[1], Some(raw[2])).unwrap();
+            let hl = 2 + kdf_params_len(raw[1], &raw[2..]).unwrap();
             let file_key = plane_key(&kdf_open(&raw[1..hl], Secret::Identity(&bob)).unwrap(), b"HC640 plane v1", Plane::None);
             let header = raw[..hl + NONCE + 2].to_vec();
             let mut fake = header.clone();
@@ -852,16 +855,16 @@ mod tests {
     }
 
     #[test]
-    fn archive_key_messages() {
+    fn agile_key_messages() {
         let sk = pq::SecretKey::generate_archive();
         let pk = sk.public();
         let syms = seal_signed(Secret::Recipient(&pk), &N, &S, FAST, b"for the long haul", Some(&sk)).unwrap();
         let bytes = glyph::symbols_to_bytes(&syms).unwrap();
-        assert_eq!(bytes[1], KDF_ARCHIVE);
+        assert_eq!(bytes[1], KDF_AGILE);
         // The CLI routes on these before decrypting; an unknown kind fails there, not here.
         assert!(matches!(key_kind(&syms), Ok(KeyKind::PublicKey)));
-        assert!(matches!(kind_of_kdf_byte(KDF_ARCHIVE), Some(KeyKind::PublicKey)));
-        assert!(bytes.len() > 2 + pq::ARCHIVE_HEADER_LEN);
+        assert!(matches!(kind_of_kdf_byte(KDF_AGILE), Some(KeyKind::PublicKey)));
+        assert!(bytes.len() > 2 + pq::FRODO_CT_LEN);
         let o = open_verified(Secret::Identity(&sk), &syms, Some(&pk)).unwrap();
         assert_eq!(o.plaintext, b"for the long haul");
         assert!(o.verified);
@@ -869,7 +872,11 @@ mod tests {
         // message (that would silently drop its FrodoKEM layer).
         assert!(open(Secret::Identity(&pq::SecretKey::generate()), &syms).is_err());
         let other = pq::SecretKey::generate().public();
-        assert!(seal(Secret::Recipients(&[pk.clone(), other]), &N, &S, FAST, b"x").unwrap_err().contains("archive"));
+        assert!(seal(Secret::Recipients(&[pk.clone(), other]), &N, &S, FAST, b"x").unwrap_err().contains("agile"));
+        // Swapping out ML-KEM: a key with X25519 + FrodoKEM only.
+        let swapped = pq::SecretKey::generate_agile(&[crate::kem::KemId::X25519, crate::kem::KemId::Frodo1344]).unwrap();
+        let s2 = seal(Secret::Recipient(&swapped.public()), &N, &S, FAST, b"no module lattices").unwrap();
+        assert_eq!(open(Secret::Identity(&swapped), &s2).unwrap(), b"no module lattices");
         // Relabelling the key type as an ordinary PQ message fails (wrong length / wrong key).
         let mut b = bytes.clone();
         b[1] = KDF_HYBRID_PQ;

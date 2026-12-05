@@ -89,7 +89,7 @@ A one-page summary is in [docs/OVERVIEW.md](docs/OVERVIEW.md). The sections belo
 | `src/v4.rs`, `src/cipher.rs` | HC640 v4 (ARX stream cipher) and v3 (SPN block cipher) |
 | `src/aead.rs`, `src/suite.rs` | XHC640-Poly1305 and the cipher suites / cascades |
 | `src/format.rs`, `src/stream.rs` | message and stream formats |
-| `src/pq.rs`, `src/epoch.rs`, `src/pairing.rs`, `src/trust.rs`, `src/words.rs` | keys, forward secrecy, pairing/duress, verification, word list |
+| `src/pq.rs`, `src/kem.rs`, `src/epoch.rs`, `src/pairing.rs`, `src/trust.rs`, `src/words.rs` | keys, swappable key-exchange algorithms, forward secrecy, pairing/duress, verification, word list |
 | `docs/` | specs, format reference, threat model, review guide, cryptanalysis log and raw outputs |
 | `tests/` | Wycheproof and RFC vectors (`kat.rs`), HC640's own vectors (`hc640_vectors.rs`) |
 | `reference/python/` | independent implementation from the specs |
@@ -287,23 +287,37 @@ signature any one of them can rewrite the message and the others will accept it.
 forgery, and shows that requiring the sender's signature (`--from alice.pub`) stops it. HC640 warns when
 you encrypt to several people without `--sign`. Age and DataLock have the same property.
 
-## Archive keys (FrodoKEM)
+## Crypto agility: choose the math per key
 
 ```sh
-hc640 pq-keygen vault --archive      # vault.pub (~50 KB) + vault.sec
+hc640 pq-keygen vault --archive                     # X25519 + ML-KEM-1024 + FrodoKEM-1344
+hc640 pq-keygen alice --kems x25519,frodo1344       # ML-KEM swapped out
 hc640 encrypt --to vault.pub < records.tar > records.hc
 ```
 
-An archive key adds **FrodoKEM-1344** as a third key exchange next to ML-KEM-1024 and X25519. Messages
-and streams to it are readable only if *all three* break. FrodoKEM is plain LWE: it has none of the
-ring/module structure ML-KEM uses for speed, which is exactly what new lattice research (2026) targets,
-so it is the hedge for data that must stay secret for decades. Germany's BSI and the Dutch NLNCSA
-recommend it; NIST did not standardise it (NIST's backup KEM is HQC), and CNSA 2.0 does not allow it.
+An **agile key** names the set of key exchanges a sender must combine to reach it. Every message
+carries the set, every algorithm's ciphertext, and a key that hashes them all together, so it stays
+secret while **any one** algorithm holds. If one breaks, make a new key without it; old messages
+name their set and still open. The set is in the fingerprint, so nobody can strip an algorithm
+unnoticed, and a message for one set is refused by a key with another.
 
-Cost: +21.7 KB per message, a ~50 KB public key, ~15 ms more to decrypt. Not for chat: for archives,
-backups and records. An archive key can't be mixed with other recipients in one message (HC640 refuses
-rather than silently dropping FrodoKEM). The implementation (`frodo-kem-rs`, pinned) is checked against
-the FrodoKEM authors' official known-answer vectors.
+| ID | Algorithm | Math | Public key | Per message |
+|---|---|---|---|---|
+| 1 | X25519 | elliptic curve (classical) | 32 B | 32 B |
+| 2 | ML-KEM-1024 | module lattice (FIPS 203) | 1.6 KB | 1.6 KB |
+| 3 | FrodoKEM-1344 | plain lattice, no structure | 21.5 KB | 21.7 KB |
+| 4 | HQC-256 | error-correcting codes | **reserved** | |
+
+**HQC is reserved, not shipped.** NIST picked it as the backup to ML-KEM in 2025, but FIPS 207 is not
+published even as a draft, and the official code changed incompatibly in October 2026 (v5.0 to v5.1).
+Every Rust HQC we tested implements an older version and fails the current official vectors. Files
+must stay readable for decades, so HQC goes in when FIPS 207 is final and an implementation passes its
+vectors: one entry in `src/kem.rs` and a known-answer test.
+
+FrodoKEM is the hedge against attacks on lattice *structure* (the 2026 research target); BSI and
+NLNCSA recommend it, NIST did not standardise it, and CNSA 2.0 does not allow it. The FrodoKEM code
+(`frodo-kem-rs`, pinned) passes the FrodoKEM authors' official vectors. Agile keys can't yet be mixed
+with other recipients in one message (HC640 refuses rather than dropping algorithms).
 
 ## Large files (streaming)
 

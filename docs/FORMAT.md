@@ -14,7 +14,7 @@ them against `tests/vectors/hc640/*.json`.
 | HC640 v4 / HC640v4-Poly1305 | 20-round ARX stream cipher and AEAD: [SPEC-v4.md](SPEC-v4.md) |
 | XChaCha20-Poly1305 | draft-irtf-cfrg-xchacha, 24-byte nonce |
 | ML-KEM-1024, ML-DSA-65 | FIPS 203, FIPS 204 |
-| FrodoKEM-1344-SHAKE | FrodoKEM specification (ISO version, with salt), category 5; archive keys only |
+| FrodoKEM-1344-SHAKE | FrodoKEM specification (ISO version, with salt), category 5; agile keys only |
 | X25519, Ed25519 | RFC 7748, RFC 8032 (`verify_strict`) |
 | Argon2id | RFC 9106, version 0x13, 32-byte output |
 
@@ -61,7 +61,7 @@ after authentication. Planes are key separation, not extra encryption layers.
 | 2 public key | eph_x25519 (32) \|\| mlkem_ct (1568) | hybrid secret (§3.2) |
 | 3 multi-recipient | count (1..64) \|\| file_id (16) \|\| count × stanza (1664) | random file key (§3.3) |
 | 4 epoch key | epoch_id (16) \|\| eph_x25519 (32) \|\| mlkem_ct (1568) | hybrid secret to the epoch key (§7) |
-| 5 archive key | eph_x25519 (32) \|\| mlkem_ct (1568) \|\| frodo_ct (21696) | archive secret (§3.2.1) |
+| 5 agile key | n (1) \|\| ids (n) \|\| ct_1 \|\| … \|\| ct_n | agile secret (§3.2.1) |
 
 ### 3.2 Hybrid KEM (ML-KEM-1024 + X25519)
 
@@ -77,21 +77,30 @@ this the generic parallel combiner (Giacon–Heuer–Poettering, PKC 2018): IND-
 with HMAC-SHA256 modelled as a random oracle. Format 9 / stream 2 used the X-Wing shape without `ct`;
 that relied on ML-KEM's C2PRI property, which X-Wing proves only for ML-KEM-768 with SHA3-256.
 
-#### 3.2.1 Archive KEM (ML-KEM-1024 + FrodoKEM-1344 + X25519)
+#### 3.2.1 Agile KEM (crypto agility)
 
-Used automatically when the recipient's public key is an archive key (§5).
+Used automatically when the recipient's public key is an agile key (§5). The key names its KEM set;
+the sender must use exactly that set.
+
+| ID | KEM | public key | ciphertext | shared secret |
+|---|---|---|---|---|
+| 1 | X25519 (ciphertext = ephemeral public key; all-zero secret rejected) | 32 | 32 | 32 |
+| 2 | ML-KEM-1024 | 1568 | 1568 | 32 |
+| 3 | FrodoKEM-1344-SHAKE (mu, salt random) | 21520 | 21696 | 32 |
+| 4 | reserved: HQC-256, once FIPS 207 is final. Readers refuse it. | | | |
+
+A set is 2..8 distinct IDs in ascending order with at least one post-quantum KEM (any ID but 1).
 
 ```
-recipient public: x_pub (32), ek (1568), frodo_pk (21520)
-sender: as §3.2 for eph, ss_x, (ct_m, ss_m)
-        (ct_f, ss_f) = FrodoKEM-1344-SHAKE.Encaps(frodo_pk)        mu, salt random
-secret = HMAC("HC640 archive hybrid v1", ss_m || ss_f || ss_x || ct_m || ct_f || eph || x_pub)
+header = n || ids || ct_1 || ... || ct_n                       (in ID order)
+R      = SHA-256("HC640 agile recipient v1" || pk_1 || ... || pk_n)
+secret = HMAC("HC640 agile hybrid v1", n || ids || ss_1 || ... || ss_n || ct_1 || ... || ct_n || R)
 ```
 
-Fixed lengths (32, 32, 32, 1568, 21696, 32, 32). Same generic combiner as §3.2 with a third KEM: the
-secret holds if any one of ML-KEM, FrodoKEM or X25519 holds. FrodoKEM is plain LWE (no ring or module
-structure), so it covers an attack on the structure ML-KEM depends on. An archive key can't be one of
-several recipients (kdf 3); the writer refuses rather than drop the FrodoKEM layer.
+Every length is fixed by its ID, so the encoding is unambiguous. This is the generic parallel combiner
+(§3.2) over n KEMs: the secret holds if any one component holds. A reader refuses a header whose set
+differs from its key's, unknown or reserved IDs, and any length mismatch. An agile key can't be one
+of several recipients (kdf 3); the writer refuses rather than drop components.
 
 ### 3.3 Multi-recipient stanza i (0-based)
 
@@ -149,11 +158,12 @@ secret (plain)   = "HC640-SECRET-3:" hex( x25519 (32) || mlkem_seed d||z (64) ||
 secret (protected) = "HC640-SECRET-5:" base64url( m (u32) || t (u32) || lanes (1) || salt (16) || nonce (24) || suite=2 (1)
                      || suite_seal(2, Argon2id(passphrase, salt, m, t, lanes), nonce, A = prefix || preceding bytes, secret (160)) )
                      Readers refuse m < 19 MiB or t < 2.
-archive public    = "HC640-PUBLIC-A1:" hex( public key fields above || frodo_pk (21520) )
-archive secret    = "HC640-SECRET-A1:" hex( secret fields above || frodo_seed s||seedSE||z (112) )
-                    protected form: as above with a 272-byte secret; the length tells them apart.
-                    The FrodoKEM key pair is regenerated from frodo_seed on use.
-storage_key(label) = HMAC(secret bytes (160, or 272 for archive keys), label)       (labels: "HC640 pair store v1", "HC640 epoch store v1")
+agile public      = "HC640-PUBLIC-K1:" hex( public key fields above || n || ids || extra public keys )
+agile secret      = "HC640-SECRET-K1:" hex( secret fields above || n || ids || extra seeds )
+                    extra = components beyond the identity's own X25519 and ML-KEM keys, in ID order:
+                    FrodoKEM pk (21520) / seed s||seedSE||z (112), regenerated on use.
+                    Protected form: as above with the longer secret; its length says which.
+storage_key(label) = HMAC(secret bytes (all of them, agile tail included), label)       (labels: "HC640 pair store v1", "HC640 epoch store v1")
 ```
 
 Readers reject low-order X25519 points and ML-KEM keys that fail the FIPS 203 modulus check.
@@ -162,7 +172,7 @@ Readers reject low-order X25519 points and ML-KEM keys that fail the FIPS 203 mo
 
 ```
 fp = SHA-256("HC640 fingerprint v2" || x25519_pub || mlkem_ek || ed25519_pub || mldsa65_pub)
-fp = SHA-256("HC640 fingerprint archive v1" || x25519_pub || mlkem_ek || ed25519_pub || mldsa65_pub || frodo_pk)   (archive keys)
+fp = SHA-256("HC640 fingerprint agile v1" || x25519_pub || mlkem_ek || ed25519_pub || mldsa65_pub || n || ids || extra pks)   (agile keys)
 glyphs: v = u128 big-endian from fp[0..16]; for i in 0..n: d_i = v mod 640, v = v div 640
 words:  d_i -> line d_i of data/hc640_words.txt (SHA-256 f4a938f9...8073)
 display 8 glyphs (74.6 bits); --long 12 (111.9 bits)

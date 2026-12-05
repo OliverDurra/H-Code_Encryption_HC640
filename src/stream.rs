@@ -165,16 +165,18 @@ pub fn decrypt<R: Read, W: Write>(secret: Secret, from: Option<&pq::PublicKey>, 
         return Err(format!("unsupported HC640 stream version {}", header[MAGIC.len()]));
     }
     let kdf_byte = header[MAGIC.len() + 1];
-    let count = if format::kdf_is_multi(kdf_byte) {
-        let c = read_exact(&mut input, 1)?;
-        header.extend_from_slice(&c);
-        Some(c[0])
-    } else {
-        None
-    };
-    let plen = format::kdf_params_len(kdf_byte, count).ok_or_else(|| format!("unknown key type {kdf_byte}"))?;
-    header.extend(read_exact(&mut input, plen - count.is_some() as usize + 16 + 4)?);
     let kb = MAGIC.len() + 1;
+    // Multi-recipient and agile headers announce their length in their first bytes: read until
+    // the length is known, then the rest.
+    let plen = loop {
+        let have = header.len() - (kb + 1);
+        match format::kdf_params_need(kdf_byte, &header[kb + 1..])? {
+            Ok(n) => break n,
+            Err(need) => header.extend(read_exact(&mut input, need - have)?),
+        }
+    };
+    let have = header.len() - (kb + 1);
+    header.extend(read_exact(&mut input, plen - have + 16 + 4)?);
     let master = format::kdf_open(&header[kb..kb + 1 + plen], secret)?;
     let rest = &header[kb + 1 + plen..];
     let prefix: [u8; 16] = rest[..16].try_into().unwrap();
@@ -409,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn stream_to_archive_key() {
+    fn stream_to_agile_key() {
         let sk = pq::SecretKey::generate_archive();
         let data = vec![9u8; 5000];
         let mut s = Vec::new();
