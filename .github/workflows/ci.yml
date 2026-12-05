@@ -19,3 +19,23 @@ jobs:
         run: |
           cargo run --release --example gen_vectors
           git diff --exit-code tests/vectors/hc640
+  lean:
+    # Formal model of the agile key, signature-block, combiner and epoch formats (formal/README.md):
+    # the proofs must check, and the Lean parsers must agree with the Rust ones on every case.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lean 4.19.0
+        run: |
+          curl -sSL https://github.com/leanprover/lean4/releases/download/v4.19.0/lean-4.19.0-linux.tar.zst | unzstd | tar x -C "$HOME"
+          echo "$HOME/lean-4.19.0-linux/bin" >> "$GITHUB_PATH"
+      - name: Proofs check (no sorry)
+        working-directory: formal
+        run: |
+          ! grep -rn "sorry\|admit\|native_decide" HC640 HC640.lean
+          lake build
+      - name: Lean model agrees with the Rust parsers
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo run --release --example formal_cases > formal/cases.txt
+          formal/.lake/build/bin/difftest formal/cases.txt
