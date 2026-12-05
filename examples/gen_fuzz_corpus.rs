@@ -17,6 +17,12 @@ fn main() {
     let bob = pq::SecretKey::generate();
     // An agile key (X25519 + ML-KEM in the agile format): small enough for the fuzz length limits.
     let carol = pq::SecretKey::generate_agile(&[hc640::kem::KemId::X25519, hc640::kem::KemId::MlKem1024]).unwrap();
+    // An agile signer (K2: Ed25519 + ML-DSA-87), so the self-describing signature paths get seeds.
+    let dave = pq::SecretKey::generate_agile_signed(
+        &[hc640::kem::KemId::X25519, hc640::kem::KemId::MlKem1024],
+        &[hc640::sig::SigId::Ed25519, hc640::sig::SigId::MlDsa87],
+    )
+    .unwrap();
     let n = [1u8; 24];
     let s = [2u8; 16];
     let msgs = vec![
@@ -28,6 +34,7 @@ fn main() {
         ("multi3", format::seal(Secret::Recipients(&[alice.public(), bob.public(), pq::SecretKey::generate().public()]), &n, &s, fast, b"m").unwrap()),
         ("agile", format::seal(Secret::Recipient(&carol.public()), &n, &s, fast, b"agile").unwrap()),
         ("pq_signed", format::seal_signed(Secret::Recipient(&bob.public()), &n, &s, fast, b"signed", Some(&alice)).unwrap()),
+        ("key_signed_agile", format::seal_signed(Secret::Key(&key), &n, &s, fast, b"agile sig", Some(&dave)).unwrap()),
     ];
     for (name, syms) in &msgs {
         put("message_text", &format!("{name}_glyph"), format::render(syms, Style::Text).as_bytes());
@@ -41,6 +48,8 @@ fn main() {
     put("public_key", "carol_agile", carol.public().to_text().as_bytes());
     put("secret_key", "plain", alice.to_text().as_bytes());
     put("secret_key", "agile", carol.to_text().as_bytes());
+    put("public_key", "dave_agile_sigs", dave.public().to_text().as_bytes());
+    put("secret_key", "agile_sigs", dave.to_text().as_bytes());
     put("secret_key", "protected", alice.to_protected_text(b"passphrase", fast).unwrap().as_bytes());
     let fa = alice.public().fingerprint().unwrap();
     let fb = bob.public().fingerprint().unwrap();
@@ -62,8 +71,14 @@ fn main() {
         hc640::stream::encrypt(Secret::Key(&key), &s, fast, suite::Suite::Cascade, hc640::format::Plane::None, chunk, None, &vec![7u8; len][..], &mut out).unwrap();
         put("stream", name, &out);
     }
+    {
+        let mut out = Vec::new();
+        hc640::stream::encrypt(Secret::Key(&key), &s, fast, suite::Suite::Cascade, hc640::format::Plane::None, 10, Some(&dave), &[7u8; 1500][..], &mut out).unwrap();
+        put("stream", "signed_agile", &out);
+    }
     let (bundle, _, _, _) = hc640::epoch::create(&alice, 999_000, 86400).unwrap();
     put("epoch", "bundle", bundle.as_bytes());
+    put("epoch", "bundle_agile", hc640::epoch::create(&dave, 999_000, 86400).unwrap().0.as_bytes());
     let eb = hc640::epoch::verify(&bundle, 1_000_000).unwrap();
     let em = format::seal(Secret::EpochRecipient(&eb), &n, &s, fast, b"fs").unwrap();
     put("message_bytes", "epoch", &glyph::symbols_to_bytes(&em).unwrap());
@@ -77,6 +92,17 @@ fn main() {
             seed.extend_from_slice(f);
         }
         put("batch", "signed", &seed);
+    }
+    {
+        let (mut w, open) = hc640::batch::Writer::open(Secret::Key(&key), &s, fast, suite::Suite::CascadeV4, hc640::format::Plane::None, Some(&dave)).unwrap();
+        let mut frames = vec![open, w.seal(b"one").unwrap()];
+        frames.push(w.close().unwrap());
+        let mut seed = Vec::new();
+        for f in &frames {
+            seed.extend_from_slice(&(f.len() as u16).to_be_bytes());
+            seed.extend_from_slice(f);
+        }
+        put("batch", "signed_agile", &seed);
     }
     eprintln!("corpus written to fuzz/corpus/");
 }

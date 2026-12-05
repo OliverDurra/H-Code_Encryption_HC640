@@ -11,6 +11,7 @@ pub mod glyph;
 pub mod kem;
 pub mod pairing;
 pub mod pq;
+pub mod sig;
 pub mod stream;
 pub mod suite;
 pub mod trust;

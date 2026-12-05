@@ -19,8 +19,12 @@ USAGE:
                                         --kems LIST makes an agile key: senders must use exactly
                                         these key exchanges, all combined (x25519, mlkem1024,
                                         frodo1344; 2+, one post-quantum), e.g. --kems x25519,frodo1344
-                                        --archive = --kems x25519,mlkem1024,frodo1344 (~21.7 KB more
-                                        per message; for long-term stored data)
+                                        --sigs LIST picks its signatures, ALL of which must verify
+                                        (ed25519, mldsa65, mldsa87, slhdsa256s; 2+, one post-quantum;
+                                        default ed25519,mldsa65), e.g. --sigs ed25519,mldsa87
+                                        --archive = --kems x25519,mlkem1024,frodo1344
+                                          --sigs ed25519,mldsa87,slhdsa256s (~21.7 KB more per
+                                          message, ~34 KB per signature; for long-term stored data)
   hc640 protect FILE.sec                passphrase-protect an existing unprotected key file in place
   hc640 fingerprint FILE.pub [--long]  show a key's glyph fingerprint + words to read aloud
                                         (--long: 12 glyphs, plus the full hex)
@@ -355,6 +359,7 @@ fn main() {
     let pass_file: Option<String> = args.windows(2).find(|w| w[0] == "--key-passphrase-file").map(|w| w[1].clone());
     let mut unprotected = false;
     let mut kems: Option<Vec<hc640::kem::KemId>> = None;
+    let mut sigs: Option<Vec<hc640::sig::SigId>> = None;
     let mut long = false;
     let mut answer: Option<String> = None;
     let mut src = None;
@@ -425,6 +430,11 @@ fn main() {
             }
             "--archive" => {
                 kems = Some(vec![hc640::kem::KemId::X25519, hc640::kem::KemId::MlKem1024, hc640::kem::KemId::Frodo1344]);
+                sigs = Some(pq::ARCHIVE_SIGS.to_vec());
+                None
+            }
+            "--sigs" => {
+                sigs = Some(hc640::sig::parse_set(&val()).unwrap_or_else(|e| die(&e)));
                 None
             }
             "--kems" => {
@@ -540,9 +550,12 @@ fn main() {
                     die(&format!("{p} already exists; not overwriting"));
                 }
             }
-            let sk = match &kems {
-                Some(ids) => pq::SecretKey::generate_agile(ids).unwrap_or_else(|e| die(&e)),
-                None => pq::SecretKey::generate(),
+            let sk = if kems.is_none() && sigs.is_none() {
+                pq::SecretKey::generate()
+            } else {
+                let k = kems.clone().unwrap_or_else(|| vec![hc640::kem::KemId::X25519, hc640::kem::KemId::MlKem1024]);
+                let s = sigs.clone().unwrap_or_else(|| pq::DEFAULT_SIGS.to_vec());
+                pq::SecretKey::generate_agile_signed(&k, &s).unwrap_or_else(|e| die(&e))
             };
             let text = if unprotected {
                 eprintln!("hc640: warning: writing {sec_path} WITHOUT a passphrase (--unprotected)");
@@ -553,7 +566,11 @@ fn main() {
             };
             write_secret_file(&sec_path, &text);
             std::fs::write(&pub_path, sk.public().to_text()).unwrap_or_else(|e| die(&format!("{pub_path}: {e}")));
-            eprintln!("wrote {pub_path} (share this) and {sec_path} (keep private){}", kems.as_deref().map(|k| format!("; agile key: {}", hc640::kem::set_name(k))).unwrap_or_default());
+            let agile = match (sk.kems(), sk.sigs()) {
+                (Some(k), Some(s)) => format!("; agile key: {}, signed with {}", hc640::kem::set_name(k), hc640::sig::set_name(s)),
+                _ => String::new(),
+            };
+            eprintln!("wrote {pub_path} (share this) and {sec_path} (keep private){agile}");
             eprintln!("fingerprint: {}", pq::fingerprint_glyphs(&sk.public().fingerprint().unwrap()));
         }
         "protect" => {
@@ -845,6 +862,9 @@ fn main() {
                 writeln!(out, "{}", hc640::words::glyph_line(&g)).unwrap();
                 writeln!(out, "{}", hc640::words::word_line(&g)).unwrap();
             }
+            let kems = pk.kems().map_or("x25519 + mlkem1024".into(), hc640::kem::set_name);
+            let sigs = pk.sigs().map_or("ed25519 + mldsa65".into(), hc640::sig::set_name);
+            eprintln!("key exchange: {kems}; signatures: {sigs}");
         }
         "encrypt" | "batch-encrypt" => {
             let src = resolve(src, true);

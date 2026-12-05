@@ -125,6 +125,29 @@ mldsa65_sig   = ML-DSA-65.Sign(signed_data, context = "HC640 v4 signature")   (d
 Both signatures must verify. `fp` is the signer's fingerprint (§6). Because `header` includes the KEM
 ciphertext, re-encrypting a signed payload to someone else breaks the signature.
 
+#### 3.4.1 Agile signatures (K2 keys)
+
+```
+signed:   0x02 || agile block || message
+agile block = fp (32) || m (1) || ids (m) || sig_1 || .. || sig_m      (ids ascending; lengths fixed by ID)
+T           = fp || m || ids || signed_data
+Ed25519     : Ed25519.Sign("HC640 agile signature v1" || T)
+ML-DSA-*    : ML-DSA.Sign(T, context = "HC640 agile signature v1")      (deterministic, FIPS 204)
+SLH-DSA     : SLH-DSA.Sign(T, context = "HC640 agile signature v1")     (deterministic, FIPS 205)
+```
+
+| ID | Algorithm | Signature | Public key | Seed it adds to a key |
+|---|---|---|---|---|
+| 1 | Ed25519 | 64 | 32 | none (identity's own) |
+| 2 | ML-DSA-65 | 3309 | 1952 | none (identity's own) |
+| 3 | ML-DSA-87 | 4627 | 2592 | 32 (FIPS 204 ξ) |
+| 4 | SLH-DSA-SHAKE-256s | 29792 | 64 | 96 (SK.seed ‖ SK.prf ‖ PK.seed) |
+
+A set has 2..8 distinct IDs, at least one post-quantum (not 1). The verifier requires the block's
+`m || ids` to equal the signer key's set, the block length to be exactly what that set implies, and
+**every** component to verify. The block names its own set, so a reader can find where the message
+starts without the signer's key (it then reports the signer unverified).
+
 ### 3.5 Text forms
 
 - **Glyph text:** `"HC640:"` followed by glyphs. A 1-byte pad count `p` (0..7) is prepended and `p`
@@ -138,11 +161,13 @@ ciphertext, re-encrypting a signed payload to someone else breaks the signature.
 
 ```
 header = "HC640STR" || 0x04 || kdf || kdf params || nonce_prefix (16) || suite (1) || chunk_log2 (1) || signed (1) || plane (1)
+         [|| m || ids (m)]   when signed = 2 (agile signer): fixes the trailer length before any chunk
 H      = SHA-256(header);  k = HMAC(master, "HC640 stream v2" || plane)
 chunk i = suite_seal(suite, k, nonce = nonce_prefix || u64(i), A = H || u64(i) || flag, data_i)
   flag = 0 (more), 1 (last data chunk); data chunks are exactly 2^chunk_log2 bytes except the last (0..=)
 trailer (if signed) = suite_seal(suite, k, nonce_prefix || u64(n), H || u64(n) || 0x02, signature block)
   signature block = fp || ed25519 || mldsa65 over  header || fp || SHA-256(entire plaintext)
+                    (signed = 2: the agile block of §3.4.1 over the same data)
 ```
 
 A reader demanding a plane checks it before writing any plaintext.
@@ -158,11 +183,18 @@ secret (plain)   = "HC640-SECRET-3:" hex( x25519 (32) || mlkem_seed d||z (64) ||
 secret (protected) = "HC640-SECRET-5:" base64url( m (u32) || t (u32) || lanes (1) || salt (16) || nonce (24) || suite=2 (1)
                      || suite_seal(2, Argon2id(passphrase, salt, m, t, lanes), nonce, A = prefix || preceding bytes, secret (160)) )
                      Readers refuse m < 19 MiB or t < 2.
-agile public      = "HC640-PUBLIC-K1:" hex( public key fields above || n || ids || extra public keys )
-agile secret      = "HC640-SECRET-K1:" hex( secret fields above || n || ids || extra seeds )
-                    extra = components beyond the identity's own X25519 and ML-KEM keys, in ID order:
-                    FrodoKEM pk (21520) / seed s||seedSE||z (112), regenerated on use.
-                    Protected form: as above with the longer secret; its length says which.
+agile public (K2) = "HC640-PUBLIC-K2:" hex( public key fields above || 0xA2 || n || kem ids || m || sig ids
+                                      || extra KEM public keys || extra signature public keys )
+agile secret (K2) = "HC640-SECRET-K2:" hex( secret fields above || 0xA2 || n || kem ids || m || sig ids
+                                      || extra KEM seeds || extra signature seeds )
+                    extra = components beyond the identity's own X25519, ML-KEM, Ed25519 and ML-DSA-65
+                    keys, each in ID order: FrodoKEM pk (21520) / seed s||seedSE||z (112);
+                    ML-DSA-87 pk (2592) / seed (32); SLH-DSA-SHAKE-256s pk (64) / seed (96).
+                    All regenerated from the seeds on use.
+agile (K1, read-only) = "HC640-PUBLIC-K1:" / "HC640-SECRET-K1:" hex( fields above || n || kem ids || extra KEM parts )
+                    The pre-K2 agile key: no signature set, signs like a classic key (§3.4).
+                    Protected form (either): as above with the longer secret; its first tail byte
+                    (0xA2, or n = 2..8 for K1) says which. A loaded key must match its prefix.
 storage_key(label) = HMAC(secret bytes (all of them, agile tail included), label)       (labels: "HC640 pair store v1", "HC640 epoch store v1")
 ```
 
@@ -172,7 +204,8 @@ Readers reject low-order X25519 points and ML-KEM keys that fail the FIPS 203 mo
 
 ```
 fp = SHA-256("HC640 fingerprint v2" || x25519_pub || mlkem_ek || ed25519_pub || mldsa65_pub)
-fp = SHA-256("HC640 fingerprint agile v1" || x25519_pub || mlkem_ek || ed25519_pub || mldsa65_pub || n || ids || extra pks)   (agile keys)
+fp = SHA-256("HC640 fingerprint agile v1" || x25519_pub || mlkem_ek || ed25519_pub || mldsa65_pub || n || ids || extra pks)   (K1 keys)
+fp = SHA-256("HC640 fingerprint agile v2" || x25519_pub || mlkem_ek || ed25519_pub || mldsa65_pub || K2 tail)   (K2 keys: both sets and every extra pk)
 glyphs: v = u128 big-endian from fp[0..16]; for i in 0..n: d_i = v mod 640, v = v div 640
 words:  d_i -> line d_i of data/hc640_words.txt (SHA-256 f4a938f9...8073)
 display 8 glyphs (74.6 bits); --long 12 (111.9 bits)
@@ -182,9 +215,10 @@ challenge = words 1-4, countersign = words 5-8
 ## 7. Epoch keys (forward secrecy)
 
 ```
-bundle = "HC640-EPOCH-1:" base64url( epoch_id (16) || not_before (u64) || not_after (u64)
-         || x25519_pub (32) || mlkem_ek (1568) || identity public key raw (3584) || signature block )
-signature block over "HC640 epoch v1" || everything before it
+bundle = "HC640-EPOCH-2:" base64url( epoch_id (16) || not_before (u64) || not_after (u64)
+         || x25519_pub (32) || mlkem_ek (1568) || u32(len) || identity public key raw (len) || signature block )
+signature block (the identity's own kind, §3.4 or §3.4.1) over "HC640 epoch v2" || everything before it
+Still read: "HC640-EPOCH-1:" with a fixed 3584-byte classic identity, signed over "HC640 epoch v1".
 stored secret = "HC640-EPOCH-SECRET-2:" base64url( epoch_id || not_after || nonce (24)
                 || suite_seal(2, storage_key("HC640 epoch store v1"), nonce, A = prefix || epoch_id || not_after, x25519 || mlkem_seed) )
 ```
@@ -219,6 +253,7 @@ One frame per text line: `"HC640BA:"` + Base64url, or `"HC640B:"` + glyphs (§3.
 
 ```
 OPEN    = 'O' || 0x01 || kdf || kdf params || batch_id (16) || suite (1) || plane (1) || signed (1)
+          signed: 0 none, 1 classic block (§3.4), 2 agile block (§3.4.1, self-describing)
 H       = SHA-256(OPEN)
 k       = HMAC(master, "HC640 batch v1" || plane || H)
 DATA_i  = 'D' || u64(i) || suite_seal(suite, k, nonce = batch_id || u64(i), A = H || 'D' || u64(i), msg_i)

@@ -444,12 +444,9 @@ struct MlDsaTest {
     result: String,
 }
 
-type MlDsa65 = ml_dsa::MlDsa65;
-
-#[test]
-fn mldsa65_deterministic_sign_from_seed_wycheproof() {
+fn mldsa_sign_seed<P: ml_dsa::MlDsaParams>(file: &str) -> (u32, u32) {
     let (mut valid, mut invalid) = (0, 0);
-    for g in load::<MlDsaSignGroup>("mldsa_65_sign_seed_test.json") {
+    for g in load::<MlDsaSignGroup>(file) {
         let Ok(seed) = <[u8; 32]>::try_from(h(&g.seed).as_slice()) else {
             for t in &g.tests {
                 assert_eq!(t.result, "invalid", "tc {}", t.id);
@@ -458,7 +455,7 @@ fn mldsa65_deterministic_sign_from_seed_wycheproof() {
             continue;
         };
         // HC640 builds its ML-DSA key exactly this way (from_seed on a 32-byte seed).
-        let sk = ml_dsa::SigningKey::<MlDsa65>::from_seed(&seed.into());
+        let sk = ml_dsa::SigningKey::<P>::from_seed(&seed.into());
         let vk = sk.expanded_key().verifying_key();
         if let Some(pk) = &g.public_key {
             assert_eq!(vk.encode()[..], h(pk)[..]);
@@ -494,24 +491,22 @@ fn mldsa65_deterministic_sign_from_seed_wycheproof() {
             }
         }
     }
-    assert_eq!((valid, invalid), VALID_INVALID_MLDSA_SIGN);
+    (valid, invalid)
 }
-const VALID_INVALID_MLDSA_SIGN: (u32, u32) = (101, 4);
 
-#[test]
-fn mldsa65_verify_wycheproof() {
+fn mldsa_verify<P: ml_dsa::MlDsaParams>(file: &str) -> (u32, u32) {
     let (mut valid, mut invalid) = (0, 0);
-    for g in load::<MlDsaVerifyGroup>("mldsa_65_verify_test.json") {
+    for g in load::<MlDsaVerifyGroup>(file) {
         let pk = h(&g.public_key);
-        let vk = ml_dsa::EncodedVerifyingKey::<MlDsa65>::try_from(pk.as_slice())
+        let vk = ml_dsa::EncodedVerifyingKey::<P>::try_from(pk.as_slice())
             .ok()
-            .map(|e| ml_dsa::VerifyingKey::<MlDsa65>::decode(&e));
+            .map(|e| ml_dsa::VerifyingKey::<P>::decode(&e));
         for t in g.tests {
             let sig = h(&t.sig);
             let ok = vk.as_ref().is_some_and(|vk| {
-                ml_dsa::EncodedSignature::<MlDsa65>::try_from(sig.as_slice())
+                ml_dsa::EncodedSignature::<P>::try_from(sig.as_slice())
                     .ok()
-                    .and_then(|e| ml_dsa::Signature::<MlDsa65>::decode(&e))
+                    .and_then(|e| ml_dsa::Signature::<P>::decode(&e))
                     .is_some_and(|s| match (&t.msg, &t.mu) {
                         (Some(m), _) => vk.verify_with_context(&h(m), &h(&t.ctx), &s),
                         (None, Some(mu)) => <[u8; 64]>::try_from(h(mu).as_slice()).is_ok_and(|mu| vk.verify_mu(&mu.into(), &s)),
@@ -527,9 +522,130 @@ fn mldsa65_verify_wycheproof() {
             }
         }
     }
-    assert_eq!((valid, invalid), VALID_INVALID_MLDSA_VERIFY);
+    (valid, invalid)
 }
-const VALID_INVALID_MLDSA_VERIFY: (u32, u32) = (79, 131);
+
+#[test]
+fn mldsa65_deterministic_sign_from_seed_wycheproof() {
+    assert_eq!(mldsa_sign_seed::<ml_dsa::MlDsa65>("mldsa_65_sign_seed_test.json"), (101, 4));
+}
+
+#[test]
+fn mldsa65_verify_wycheproof() {
+    assert_eq!(mldsa_verify::<ml_dsa::MlDsa65>("mldsa_65_verify_test.json"), (79, 131));
+}
+
+/// ML-DSA-87 (agile signature ID 3): HC640 derives it with the same `from_seed`.
+#[test]
+fn mldsa87_deterministic_sign_from_seed_wycheproof() {
+    let n = mldsa_sign_seed::<ml_dsa::MlDsa87>("mldsa_87_sign_seed_test.json");
+    assert!(n.0 > 80 && n.1 > 0, "{n:?}");
+    assert_eq!(n, VALID_INVALID_MLDSA87_SIGN);
+}
+const VALID_INVALID_MLDSA87_SIGN: (u32, u32) = (92, 4);
+
+#[test]
+fn mldsa87_verify_wycheproof() {
+    let n = mldsa_verify::<ml_dsa::MlDsa87>("mldsa_87_verify_test.json");
+    assert!(n.0 > 50 && n.1 > 50, "{n:?}");
+    assert_eq!(n, VALID_INVALID_MLDSA87_VERIFY);
+}
+const VALID_INVALID_MLDSA87_VERIFY: (u32, u32) = (71, 170);
+
+// ---------------------------------------------------------------- SLH-DSA-SHAKE-256s
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SlhVectors {
+    key_gen: Vec<SlhKeyGen>,
+    sig_gen: Vec<SlhSigGen>,
+    sig_ver: Vec<SlhSigVer>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SlhKeyGen {
+    tc_id: u32,
+    sk_seed: String,
+    sk_prf: String,
+    pk_seed: String,
+    pk: String,
+    sk: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SlhSigGen {
+    tc_id: u32,
+    deterministic: bool,
+    sk: String,
+    pk: String,
+    message: String,
+    context: String,
+    additional_randomness: Option<String>,
+    sig_sha256: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SlhSigVer {
+    tc_id: u32,
+    pk: String,
+    message: String,
+    context: String,
+    signature: String,
+    test_passed: bool,
+}
+
+fn slh_vectors() -> SlhVectors {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/acvp/slhdsa_shake256s.json");
+    serde_json::from_slice(&fs::read(p).unwrap()).unwrap()
+}
+
+type Slh = slh_dsa::Shake256s;
+
+/// FIPS 205 keygen from the three seeds: exactly how HC640 builds an SLH-DSA key (agile
+/// signature ID 4) from its 96-byte stored seed SK.seed || SK.prf || PK.seed.
+#[test]
+fn slhdsa_shake256s_keygen_acvp() {
+    let v = slh_vectors();
+    for t in &v.key_gen {
+        let sk = slh_dsa::SigningKey::<Slh>::slh_keygen_internal(&h(&t.sk_seed), &h(&t.sk_prf), &h(&t.pk_seed));
+        assert_eq!(sk.to_bytes()[..], h(&t.sk)[..], "tc {}", t.tc_id);
+        let vk: &slh_dsa::VerifyingKey<Slh> = sk.as_ref();
+        assert_eq!(vk.to_bytes()[..], h(&t.pk)[..], "tc {}", t.tc_id);
+    }
+    assert_eq!(v.key_gen.len(), 10);
+}
+
+/// External pure signing with a context, deterministic (HC640's mode) and hedged.
+#[test]
+fn slhdsa_shake256s_sign_acvp() {
+    let v = slh_vectors();
+    let mut det = 0;
+    for t in &v.sig_gen {
+        let sk = slh_dsa::SigningKey::<Slh>::try_from(h(&t.sk).as_slice()).unwrap();
+        let rnd = t.additional_randomness.as_ref().map(|r| h(r));
+        assert_eq!(t.deterministic, rnd.is_none());
+        let sig = sk.try_sign_with_context(&h(&t.message), &h(&t.context), rnd.as_deref()).unwrap();
+        assert_eq!(hex::encode(Sha256::digest(sig.to_bytes())), t.sig_sha256, "tc {}", t.tc_id);
+        let vk = slh_dsa::VerifyingKey::<Slh>::try_from(h(&t.pk).as_slice()).unwrap();
+        vk.try_verify_with_context(&h(&t.message), &h(&t.context), &sig).unwrap();
+        det += t.deterministic as u32;
+    }
+    assert_eq!((det, v.sig_gen.len()), (7, 14));
+}
+
+#[test]
+fn slhdsa_shake256s_verify_acvp() {
+    let v = slh_vectors();
+    let (mut valid, mut invalid) = (0, 0);
+    for t in &v.sig_ver {
+        let vk = slh_dsa::VerifyingKey::<Slh>::try_from(h(&t.pk).as_slice()).unwrap();
+        let ok = slh_dsa::Signature::<Slh>::try_from(h(&t.signature).as_slice())
+            .is_ok_and(|s| vk.try_verify_with_context(&h(&t.message), &h(&t.context), &s).is_ok());
+        assert_eq!(ok, t.test_passed, "tc {}", t.tc_id);
+        if ok { valid += 1 } else { invalid += 1 }
+    }
+    assert_eq!((valid, invalid), (1, 6));
+}
 
 // ---------------------------------------------------------------- FrodoKEM-1344-SHAKE
 

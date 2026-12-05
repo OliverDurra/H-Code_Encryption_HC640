@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! OPEN    = 'O' || version (1) || kdf block (kdf byte || params) || batch_id (16) || suite (1)
-//!           || plane (1) || signed (1)
+//!           || plane (1) || signed (1: fixed block, 2: agile block, self-describing)
 //! H       = SHA-256(OPEN)
 //! k       = HMAC-SHA256(master, "HC640 batch v1" || plane || H)
 //! DATA_i  = 'D' || BE64(i) || suite_seal(k, nonce = batch_id || BE64(i), aad = H || 'D' || BE64(i), msg_i)
@@ -105,7 +105,7 @@ impl<'a> Writer<'a> {
         let mut open = vec![T_OPEN, VERSION];
         open.extend_from_slice(&block);
         open.extend_from_slice(&id);
-        open.extend_from_slice(&[suite as u8, plane as u8, signer.is_some() as u8]);
+        open.extend_from_slice(&[suite as u8, plane as u8, signer.map_or(0, |s| s.sig_kind())]);
         let h: [u8; 32] = Sha256::digest(&open).into();
         let w = Writer { k: batch_key(&master, plane, &h), id, suite, h, chain: chain0(&open), open: open.clone(), next: 0, signer };
         Ok((w, open))
@@ -155,7 +155,8 @@ pub struct Reader {
     chain: [u8; 32],
     next: u64,
     missing: u64,
-    signed: bool,
+    /// 0 unsigned, 1 fixed Ed25519 + ML-DSA-65 block, 2 agile block.
+    signed: u8,
     closed: bool,
     pub plane: Plane,
 }
@@ -182,11 +183,10 @@ impl Reader {
         let plane = Plane::from_byte(rest[1])?;
         format::check_plane(plane, expect)?;
         let signed = match rest[2] {
-            0 => false,
-            1 => true,
+            k @ 0..=2 => k,
             _ => return Err("corrupt batch OPEN".into()),
         };
-        if from.is_some() && !signed {
+        if from.is_some() && signed == 0 {
             return Err("batch is NOT signed, but a sender (--from) was required".into());
         }
         let h: [u8; 32] = Sha256::digest(frame).into();
@@ -210,7 +210,7 @@ impl Reader {
     }
 
     pub fn is_signed(&self) -> bool {
-        self.signed
+        self.signed != 0
     }
 
     /// Process one DATA or CLOSE frame. With `from`, CLOSE must carry a valid signature from it.
@@ -244,7 +244,10 @@ impl Reader {
             let lost = self.missing + (i - self.next);
             return Err(format!("batch INCOMPLETE: {lost} of {i} messages missing; it cannot be verified"));
         }
-        let want = if self.signed { 32 + pq::SIG_BLOCK_LEN } else { 32 };
+        let want = match self.signed {
+            0 => 32,
+            k => 32 + pt.get(32..).map_or(Err(()), |b| pq::sig_block_len(k, b).map_err(|_| ())).map_err(|_| AUTH_FAIL)?,
+        };
         if pt.len() != want {
             return Err(AUTH_FAIL.into());
         }
@@ -252,7 +255,7 @@ impl Reader {
         if pt[..32] != self.chain {
             return Err("batch chain mismatch: frames were altered or substituted".into());
         }
-        if !self.signed {
+        if self.signed == 0 {
             return Ok(Event::Closed { count: i, signer: None, verified: false });
         }
         let block = &pt[32..];
@@ -317,6 +320,23 @@ mod tests {
             }
         }
         Err("no CLOSE".into())
+    }
+
+    #[test]
+    fn batch_signed_by_agile_key() {
+        use crate::sig::SigId::*;
+        let alice = pq::SecretKey::generate_agile_signed(&[crate::kem::KemId::X25519, crate::kem::KemId::MlKem1024], &[Ed25519, MlDsa65, MlDsa87]).unwrap();
+        let ap = alice.public();
+        let f = make(Secret::Key(&K), Some(&alice), &[b"a", b"b"]);
+        let (_, end) = read_all(&f, Secret::Key(&K), Some(&ap)).unwrap();
+        assert_eq!(end, Event::Closed { count: 2, signer: ap.fingerprint(), verified: true });
+        let (_, end) = read_all(&f, Secret::Key(&K), None).unwrap();
+        assert_eq!(end, Event::Closed { count: 2, signer: ap.fingerprint(), verified: false });
+        assert!(read_all(&f, Secret::Key(&K), Some(&pq::SecretKey::generate().public())).is_err());
+        // OPEN says "agile block": relabelling it as a fixed block changes H, so nothing opens.
+        let mut g = f.clone();
+        *g[0].last_mut().unwrap() = 1;
+        assert!(read_all(&g, Secret::Key(&K), None).is_err());
     }
 
     #[test]

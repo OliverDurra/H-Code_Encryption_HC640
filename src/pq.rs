@@ -30,15 +30,20 @@
 //!
 //! Signatures: hybrid ML-DSA-65 (NIST FIPS 204) + Ed25519. Both must verify.
 //! Signature block: signer fingerprint (32) || ed25519 sig (64) || ml-dsa-65 sig (3309)
+//! Agile keys made since K2 name their own signature set instead (see `sig.rs`): any 2+ of
+//! Ed25519, ML-DSA-65, ML-DSA-87, SLH-DSA-SHAKE-256s, at least one post-quantum, ALL must verify.
+//! Agile block: fingerprint (32) || m || ids (m) || sig_1 || .. || sig_m
 //! Fingerprint = SHA-256("HC640 fingerprint v2" || x25519_pub || mlkem_ek || ed25519_pub || mldsa_pub)
 //! It covers the WHOLE public key: encryption and signing halves. (v1 covered only the signing
 //! keys, so the encryption half of a .pub could be swapped without changing the fingerprint.)
 
 use ed25519_dalek::Signer as _;
 use crate::kem::{self, KemId};
+use crate::sig::{self, SigId};
 use frodo_kem_rs::{Algorithm as Frodo, Ciphertext as FrodoCt, DecryptionKey as FrodoDk, EncryptionKey as FrodoEk};
 use hmac::{Hmac, Mac};
-use ml_dsa::{Keypair as _, MlDsa65};
+use ml_dsa::{Keypair as _, MlDsa65, MlDsa87};
+use slh_dsa::Shake256s;
 use ml_kem::kem::{Decapsulate, Encapsulate, FromSeed, KeyExport, TryKeyInit};
 use ml_kem::{EncapsulationKey, MlKem1024};
 use sha2::{Digest, Sha256};
@@ -76,6 +81,14 @@ const SEC_PREFIX: &str = "HC640-SECRET-3:"; // unprotected (plain hex)
 /// Agile keys: the same fields followed by n || ids || each extra component's public key / seed.
 const PUB_PREFIX_AGILE: &str = "HC640-PUBLIC-K1:";
 const SEC_PREFIX_AGILE: &str = "HC640-SECRET-K1:";
+/// K2: agile keys that also name their signature set.
+const PUB_PREFIX_K2: &str = "HC640-PUBLIC-K2:";
+const SEC_PREFIX_K2: &str = "HC640-SECRET-K2:";
+/// First byte of a K2 tail. A K1 tail starts with its KEM count (2..=8), so the two can't collide.
+const K2_MARK: u8 = 0xA2;
+/// Signature set of new agile keys unless chosen: the same pair classic keys sign with.
+pub const DEFAULT_SIGS: [SigId; 2] = [SigId::Ed25519, SigId::MlDsa65];
+pub const ARCHIVE_SIGS: [SigId; 3] = [SigId::Ed25519, SigId::MlDsa87, SigId::SlhDsaShake256s];
 /// Passphrase-protected secret key file:
 ///   "HC640-SECRET-5:" base64url( m_cost (u32 BE) || t_cost (u32 BE) || lanes (1) || salt (16)
 ///                                || nonce (24) || suite (1) || cascade-sealed secret (160 + 32) )
@@ -84,7 +97,7 @@ const SEC_PREFIX_PROTECTED: &str = "HC640-SECRET-5:"; // v5: sealed with HC640 c
 const SEC_PREFIX_PROTECTED_V4: &str = "HC640-SECRET-4:";
 const SECRET_LEN: usize = X_LEN + SEED_LEN + 64;
 /// Bound on the agile tail of a secret key (n, ids, extra seeds).
-const MAX_AGILE_SECRET_TAIL: usize = 1 + kem::MAX_COMPONENTS + kem::MAX_COMPONENTS * 256;
+const MAX_AGILE_SECRET_TAIL: usize = 3 + kem::MAX_COMPONENTS + sig::MAX_COMPONENTS + (kem::MAX_COMPONENTS + sig::MAX_COMPONENTS) * 256;
 /// Minimum Argon2id cost accepted in a protected key file (OWASP minimum: 19 MiB, 2 passes).
 const MIN_KEYFILE_M_KIB: u32 = 19 * 1024;
 const MIN_KEYFILE_T: u32 = 2;
@@ -107,41 +120,95 @@ pub struct PublicKey {
     agile: Option<Agile>,
 }
 
-/// An agile key's KEM set and the concatenated extra parts (public keys, or seeds in a secret key).
+/// An agile key's KEM set and the concatenated extra parts (public keys, or seeds in a secret key),
+/// and for K2 keys its signature set and those extra parts.
 #[derive(Clone)]
 struct Agile {
     ids: Vec<KemId>,
     extra: Vec<u8>,
+    /// None: a K1 key, which signs like a classic key (Ed25519 + ML-DSA-65, fixed block).
+    sigs: Option<SigSet>,
+}
+
+#[derive(Clone)]
+struct SigSet {
+    ids: Vec<SigId>,
+    extra: Vec<u8>,
+}
+
+fn kem_part_len(k: KemId, seeds: bool) -> usize {
+    if k.extra_seed_len() == 0 { 0 } else if seeds { k.extra_seed_len() } else { k.pk_len() }
+}
+
+fn sig_part_len(k: SigId, seeds: bool) -> usize {
+    if seeds { k.extra_seed_len() } else { k.extra_pk_len() }
 }
 
 impl Agile {
-    /// n || ids || extra
+    /// K1: n || ids || extra.
+    /// K2: 0xA2 || n || kem ids || m || sig ids || kem extra || sig extra.
     fn tail(&self) -> Vec<u8> {
-        let mut t = vec![self.ids.len() as u8];
+        let mut t = Vec::new();
+        if self.sigs.is_some() {
+            t.push(K2_MARK);
+        }
+        t.push(self.ids.len() as u8);
         t.extend(self.ids.iter().map(|&k| k as u8));
+        if let Some(s) = &self.sigs {
+            t.extend(sig::set_bytes(&s.ids));
+        }
         t.extend_from_slice(&self.extra);
+        if let Some(s) = &self.sigs {
+            t.extend_from_slice(&s.extra);
+        }
         t
     }
 
     fn parse(b: &[u8], seeds: bool) -> Result<Self, String> {
+        let k2 = b.first() == Some(&K2_MARK);
+        let b = if k2 { &b[1..] } else { b };
         let n = *b.first().ok_or("agile key too short")? as usize;
         let ids = b.get(1..1 + n).ok_or("agile key too short")?.iter().map(|&x| KemId::from_byte(x)).collect::<Result<Vec<_>, _>>()?;
         kem::check_set(&ids)?;
-        let extra = b[1 + n..].to_vec();
-        let want: usize = ids.iter().map(|&k| if k.extra_seed_len() == 0 { 0 } else if seeds { k.extra_seed_len() } else { k.pk_len() }).sum();
-        if extra.len() != want {
+        let mut o = 1 + n;
+        let sig_ids = if k2 {
+            let s = sig::parse_set_bytes(&b[o..])?.map_err(|_| "agile key too short")?;
+            o += 1 + s.len();
+            Some(s)
+        } else {
+            None
+        };
+        let kem_len: usize = ids.iter().map(|&k| kem_part_len(k, seeds)).sum();
+        let sig_len: usize = sig_ids.iter().flatten().map(|&k| sig_part_len(k, seeds)).sum();
+        if b.len() - o != kem_len + sig_len {
             return Err("agile key has wrong length".into());
         }
-        Ok(Agile { ids, extra })
+        let extra = b[o..o + kem_len].to_vec();
+        let sigs = sig_ids.map(|ids| SigSet { ids, extra: b[o + kem_len..].to_vec() });
+        Ok(Agile { ids, extra, sigs })
     }
 
     /// The extra part for `id`, if this key has one.
     fn part(&self, id: KemId, seeds: bool) -> Option<&[u8]> {
         let mut o = 0;
         for &k in &self.ids {
-            let len = if k.extra_seed_len() == 0 { 0 } else if seeds { k.extra_seed_len() } else { k.pk_len() };
+            let len = kem_part_len(k, seeds);
             if k == id {
                 return (len > 0).then(|| &self.extra[o..o + len]);
+            }
+            o += len;
+        }
+        None
+    }
+
+    /// The extra signature part for `id`, if this key has one.
+    fn sig_part(&self, id: SigId, seeds: bool) -> Option<&[u8]> {
+        let s = self.sigs.as_ref()?;
+        let mut o = 0;
+        for &k in &s.ids {
+            let len = sig_part_len(k, seeds);
+            if k == id {
+                return (len > 0).then(|| &s.extra[o..o + len]);
             }
             o += len;
         }
@@ -175,6 +242,9 @@ impl Drop for SecretKey {
         }
         if let Some(a) = &mut self.agile {
             a.extra.zeroize();
+            if let Some(s) = &mut a.sigs {
+                s.extra.zeroize();
+            }
         }
     }
 }
@@ -246,6 +316,7 @@ fn fingerprint(x: &[u8], ek: &[u8], ed: &[u8], dsa: &[u8], agile_tail: Option<&[
     let mut h = Sha256::new();
     match agile_tail {
         None => h.update(b"HC640 fingerprint v2"),
+        Some([K2_MARK, ..]) => h.update(b"HC640 fingerprint agile v2"),
         Some(_) => h.update(b"HC640 fingerprint agile v1"),
     }
     for part in [x, ek, ed, dsa] {
@@ -259,6 +330,41 @@ fn fingerprint(x: &[u8], ek: &[u8], ed: &[u8], dsa: &[u8], agile_tail: Option<&[
 
 fn frodo_keypair(seed: &[u8; FRODO_SEED_LEN]) -> (FrodoEk, FrodoDk) {
     FRODO.generate_keypair_from_seed(seed).expect("FRODO_SEED_LEN matches the algorithm")
+}
+
+fn mldsa87_key(seed: &[u8]) -> ml_dsa::SigningKey<MlDsa87> {
+    let seed: [u8; 32] = seed.try_into().expect("ML-DSA-87 seed is 32 bytes");
+    ml_dsa::SigningKey::<MlDsa87>::from_seed(&seed.into())
+}
+
+/// FIPS 205 SLH-DSA key generation from its three n-byte seeds: SK.seed || SK.prf || PK.seed.
+fn slh_key(seed: &[u8]) -> slh_dsa::SigningKey<Shake256s> {
+    assert_eq!(seed.len(), 96, "SLH-DSA-SHAKE-256s seed is 96 bytes");
+    slh_dsa::SigningKey::<Shake256s>::slh_keygen_internal(&seed[..32], &seed[32..64], &seed[64..])
+}
+
+/// 0 = classic, 1 = K1 agile, 2 = K2 agile (names its signature set).
+fn key_version(a: Option<&Agile>) -> u8 {
+    match a {
+        None => 0,
+        Some(a) if a.sigs.is_none() => 1,
+        Some(_) => 2,
+    }
+}
+
+/// Length of a signature block of `kind` (1 = fixed, 2 = agile) at the start of `b`, read from
+/// its own header for agile blocks. Err if `b` is too short to hold it or names an invalid set.
+pub fn sig_block_len(kind: u8, b: &[u8]) -> Result<usize, String> {
+    const BAD: &str = "corrupt signature block";
+    let n = match kind {
+        1 => SIG_BLOCK_LEN,
+        2 => sig::block_len(&sig::parse_set_bytes(b.get(FP_LEN..).ok_or(BAD)?)?.map_err(|_| BAD)?),
+        _ => return Err(BAD.into()),
+    };
+    if b.len() < n {
+        return Err(BAD.into());
+    }
+    Ok(n)
 }
 
 fn random<const N: usize>() -> [u8; N] {
@@ -286,27 +392,49 @@ impl SecretKey {
         SecretKey { x: random(), seed: random(), sign: Some((random(), random())), agile: None }
     }
 
-    /// A new agile identity that senders must reach with exactly the KEMs in `ids`.
+    /// A new agile identity that senders must reach with exactly the KEMs in `ids`, signing with
+    /// the default Ed25519 + ML-DSA-65.
     pub fn generate_agile(ids: &[KemId]) -> Result<Self, String> {
-        kem::check_set(ids)?;
-        let mut extra = Vec::new();
-        for &k in ids {
-            let mut s = vec![0u8; k.extra_seed_len()];
-            getrandom::getrandom(&mut s).map_err(|e| e.to_string())?;
-            extra.extend_from_slice(&s);
-            s.zeroize();
-        }
-        Ok(SecretKey { agile: Some(Agile { ids: ids.to_vec(), extra }), ..Self::generate() })
+        Self::generate_agile_signed(ids, &DEFAULT_SIGS)
     }
 
-    /// The archive preset: X25519 + ML-KEM-1024 + FrodoKEM-1344.
+    /// A new agile identity: KEM set `kems`, signature set `sigs`.
+    pub fn generate_agile_signed(kems: &[KemId], sigs: &[SigId]) -> Result<Self, String> {
+        kem::check_set(kems)?;
+        sig::check_set(sigs)?;
+        let seeds = |lens: Vec<usize>| -> Result<Vec<u8>, String> {
+            let mut v = vec![0u8; lens.iter().sum()];
+            getrandom::getrandom(&mut v).map_err(|e| e.to_string())?;
+            Ok(v)
+        };
+        let extra = seeds(kems.iter().map(|k| k.extra_seed_len()).collect())?;
+        let sig_extra = seeds(sigs.iter().map(|k| k.extra_seed_len()).collect())?;
+        let sigs = Some(SigSet { ids: sigs.to_vec(), extra: sig_extra });
+        Ok(SecretKey { agile: Some(Agile { ids: kems.to_vec(), extra, sigs }), ..Self::generate() })
+    }
+
+    /// A K1 agile key (no signature set), as HC640 made before K2. Only to test that they still load.
+    #[cfg(test)]
+    pub(crate) fn generate_agile_k1(ids: &[KemId]) -> Self {
+        let mut sk = Self::generate_agile(ids).unwrap();
+        sk.agile.as_mut().unwrap().sigs = None;
+        sk
+    }
+
+    /// The archive preset: X25519 + ML-KEM-1024 + FrodoKEM-1344, signed with Ed25519 + ML-DSA-87
+    /// + SLH-DSA-SHAKE-256s (lattice and hash-based, each category 5).
     pub fn generate_archive() -> Self {
-        Self::generate_agile(&[KemId::X25519, KemId::MlKem1024, KemId::Frodo1344]).expect("valid preset")
+        Self::generate_agile_signed(&[KemId::X25519, KemId::MlKem1024, KemId::Frodo1344], &ARCHIVE_SIGS).expect("valid preset")
     }
 
     /// The KEM set senders must use, for agile keys.
     pub fn kems(&self) -> Option<&[KemId]> {
         self.agile.as_ref().map(|a| a.ids.as_slice())
+    }
+
+    /// The signature set, for K2 agile keys (None: the fixed Ed25519 + ML-DSA-65 block).
+    pub fn sigs(&self) -> Option<&[SigId]> {
+        self.agile.as_ref()?.sigs.as_ref().map(|s| s.ids.as_slice())
     }
 
     fn frodo_seed(&self) -> Option<[u8; FRODO_SEED_LEN]> {
@@ -322,6 +450,10 @@ impl SecretKey {
         let agile = self.agile.as_ref().map(|a| Agile {
             ids: a.ids.clone(),
             extra: a.ids.iter().flat_map(|&k| self.extra_public(k)).collect(),
+            sigs: a.sigs.as_ref().map(|s| SigSet {
+                ids: s.ids.clone(),
+                extra: s.ids.iter().flat_map(|&k| self.sig_extra_public(k)).collect(),
+            }),
         });
         PublicKey { x: x25519(self.x, X25519_BASEPOINT_BYTES), ek: ek.to_bytes().to_vec(), verify, agile }
     }
@@ -331,6 +463,16 @@ impl SecretKey {
         match k {
             KemId::X25519 | KemId::MlKem1024 => Vec::new(),
             KemId::Frodo1344 => frodo_keypair(&self.frodo_seed().expect("agile key holds its seeds")).0.value().to_vec(),
+        }
+    }
+
+    /// The public key of a signature component beyond the base Ed25519 + ML-DSA-65.
+    fn sig_extra_public(&self, k: SigId) -> Vec<u8> {
+        let seed = || self.agile.as_ref().and_then(|a| a.sig_part(k, true)).expect("agile key holds its seeds");
+        match k {
+            SigId::Ed25519 | SigId::MlDsa65 => Vec::new(),
+            SigId::MlDsa87 => mldsa87_key(seed()).verifying_key().encode().to_vec(),
+            SigId::SlhDsaShake256s => slh_key(seed()).as_ref().to_vec(),
         }
     }
 
@@ -370,12 +512,30 @@ impl SecretKey {
         self.sign.is_some()
     }
 
-    /// Returns a signature block: fingerprint || ed25519 sig || ml-dsa sig.
+    /// Returns a signature block: fingerprint || ed25519 sig || ml-dsa sig, or for K2 agile keys
+    /// fingerprint || m || ids || one signature per algorithm.
     pub fn sign(&self, data: &[u8]) -> Result<Vec<u8>, String> {
         let (ed_seed, dsa_seed) = self.sign.ok_or("this is an old key file without signing keys; run pq-keygen again")?;
         let fp = self.public().fingerprint().unwrap();
         let ed = ed25519_dalek::SigningKey::from_bytes(&ed_seed);
         let dsa = ml_dsa::SigningKey::<MlDsa65>::from_seed(&dsa_seed.into());
+        if let Some(ids) = self.sigs() {
+            let mut out = fp.to_vec();
+            out.extend(sig::set_bytes(ids));
+            let t = [out.as_slice(), data].concat();
+            let seed = |k| self.agile.as_ref().and_then(|a| a.sig_part(k, true)).expect("agile key holds its seeds");
+            for &k in ids {
+                let s = match k {
+                    SigId::Ed25519 => ed.sign(&[sig::LABEL, &t].concat()).to_bytes().to_vec(),
+                    SigId::MlDsa65 => dsa.expanded_key().sign_deterministic(&t, sig::LABEL).map_err(|_| "ML-DSA signing failed")?.encode().to_vec(),
+                    SigId::MlDsa87 => mldsa87_key(seed(k)).expanded_key().sign_deterministic(&t, sig::LABEL).map_err(|_| "ML-DSA signing failed")?.encode().to_vec(),
+                    SigId::SlhDsaShake256s => slh_key(seed(k)).try_sign_with_context(&t, sig::LABEL, None).map_err(|_| "SLH-DSA signing failed")?.to_vec(),
+                };
+                debug_assert_eq!(s.len(), k.sig_len());
+                out.extend(s);
+            }
+            return Ok(out);
+        }
         let mut out = fp.to_vec();
         out.extend_from_slice(&ed.sign(&[b"HC640 v4 signature".as_slice(), data].concat()).to_bytes());
         let sig = dsa
@@ -384,6 +544,11 @@ impl SecretKey {
             .map_err(|_| "ML-DSA signing failed")?;
         out.extend_from_slice(&sig.encode());
         Ok(out)
+    }
+
+    /// Signature block kind this key writes: 1 = fixed Ed25519 + ML-DSA-65, 2 = agile.
+    pub fn sig_kind(&self) -> u8 {
+        if self.sigs().is_some() { 2 } else { 1 }
     }
 
     fn secret_bytes(&self) -> Vec<u8> {
@@ -408,7 +573,11 @@ impl SecretKey {
     /// Unprotected form (plain hex). Prefer `to_protected_text`.
     pub fn to_text(&self) -> String {
         let mut b = self.secret_bytes();
-        let prefix = if self.agile.is_some() { SEC_PREFIX_AGILE } else { SEC_PREFIX };
+        let prefix = match &self.agile {
+            None => SEC_PREFIX,
+            Some(a) if a.sigs.is_some() => SEC_PREFIX_K2,
+            Some(_) => SEC_PREFIX_AGILE,
+        };
         let t = format!("{prefix}{}\n", hex(&b));
         b.zeroize();
         t
@@ -463,15 +632,18 @@ impl SecretKey {
         if s.starts_with(SEC_PREFIX_PROTECTED) {
             return Err("this key file is passphrase-protected".into());
         }
-        let (body, agile) = match s.strip_prefix(SEC_PREFIX_AGILE) {
-            Some(body) => (body, true),
-            None => (s.strip_prefix(SEC_PREFIX).ok_or("not an HC640 secret key")?, false),
+        let (body, kind) = if let Some(body) = s.strip_prefix(SEC_PREFIX_K2) {
+            (body, 2)
+        } else if let Some(body) = s.strip_prefix(SEC_PREFIX_AGILE) {
+            (body, 1)
+        } else {
+            (s.strip_prefix(SEC_PREFIX).ok_or("not an HC640 secret key")?, 0)
         };
         let mut b = unhex(body)?;
         let sk = Self::from_secret_bytes(&b);
         b.zeroize();
         let sk = sk?;
-        if sk.agile.is_some() != agile {
+        if key_version(sk.agile.as_ref()) != kind {
             return Err("secret key has wrong length".into());
         }
         Ok(sk)
@@ -494,6 +666,11 @@ impl PublicKey {
         self.agile.is_some()
     }
 
+    /// The signature set, for K2 agile keys (None: the fixed Ed25519 + ML-DSA-65 block).
+    pub fn sigs(&self) -> Option<&[SigId]> {
+        self.agile.as_ref()?.sigs.as_ref().map(|s| s.ids.as_slice())
+    }
+
     /// A component's public key.
     fn component(&self, k: KemId) -> &[u8] {
         match k {
@@ -503,11 +680,13 @@ impl PublicKey {
         }
     }
 
-    /// Checks a signature block. Both Ed25519 and ML-DSA-65 must verify.
+    /// Checks a signature block. Every algorithm in the key's set (Ed25519 and ML-DSA-65 for
+    /// classic and K1 keys) must verify.
     pub fn verify(&self, data: &[u8], block: &[u8]) -> Result<(), String> {
         const BAD: &str = "SIGNATURE INVALID: message was not signed by this key or was altered";
         let v = self.verify.as_ref().ok_or("this public key file has no signing key (old format)")?;
-        if block.len() != SIG_BLOCK_LEN {
+        let want = self.sigs().map_or(SIG_BLOCK_LEN, sig::block_len);
+        if block.len() < FP_LEN {
             return Err(BAD.into());
         }
         if block[..FP_LEN] != self.fingerprint().unwrap() {
@@ -515,6 +694,40 @@ impl PublicKey {
                 "message was signed by a different key ({})",
                 fingerprint_glyphs(block[..FP_LEN].try_into().unwrap())
             ));
+        }
+        if block.len() != want {
+            return Err(BAD.into());
+        }
+        if let Some(ids) = self.sigs() {
+            let head = FP_LEN + 1 + ids.len();
+            // The block must name exactly this key's set: no component can be stripped or swapped.
+            if block[FP_LEN..head] != sig::set_bytes(ids) {
+                return Err(BAD.into());
+            }
+            let t = [&block[..head], data].concat();
+            let mut o = head;
+            let mut ok = true;
+            for &k in ids {
+                let s = &block[o..o + k.sig_len()];
+                o += k.sig_len();
+                let part = || self.agile.as_ref().and_then(|a| a.sig_part(k, false)).expect("agile key holds its components");
+                ok &= match k {
+                    SigId::Ed25519 => ed25519_dalek::VerifyingKey::from_bytes(&v.ed)
+                        .and_then(|vk| vk.verify_strict(&[sig::LABEL, &t].concat(), &ed25519_dalek::Signature::from_bytes(s.try_into().unwrap())))
+                        .is_ok(),
+                    SigId::MlDsa65 => ml_dsa::Signature::<MlDsa65>::try_from(s)
+                        .map(|sg| ml_dsa::VerifyingKey::<MlDsa65>::decode(v.dsa.as_slice().try_into().unwrap()).verify_with_context(&t, sig::LABEL, &sg))
+                        .unwrap_or(false),
+                    SigId::MlDsa87 => ml_dsa::Signature::<MlDsa87>::try_from(s)
+                        .map(|sg| ml_dsa::VerifyingKey::<MlDsa87>::decode(part().try_into().unwrap()).verify_with_context(&t, sig::LABEL, &sg))
+                        .unwrap_or(false),
+                    SigId::SlhDsaShake256s => match (slh_dsa::VerifyingKey::<Shake256s>::try_from(part()), slh_dsa::Signature::<Shake256s>::try_from(s)) {
+                        (Ok(vk), Ok(sg)) => vk.try_verify_with_context(&t, sig::LABEL, &sg).is_ok(),
+                        _ => false,
+                    },
+                };
+            }
+            return if ok { Ok(()) } else { Err(BAD.into()) };
         }
         let ed_sig = ed25519_dalek::Signature::from_bytes(block[FP_LEN..FP_LEN + ED_SIG_LEN].try_into().unwrap());
         let ed_ok = ed25519_dalek::VerifyingKey::from_bytes(&v.ed)
@@ -532,7 +745,7 @@ impl PublicKey {
     }
 
     pub fn to_text(&self) -> String {
-        let prefix = if self.is_agile() { PUB_PREFIX_AGILE } else { PUB_PREFIX };
+        let prefix = [PUB_PREFIX, PUB_PREFIX_AGILE, PUB_PREFIX_K2][key_version(self.agile.as_ref()) as usize];
         format!("{prefix}{}\n", hex(&self.to_raw()))
     }
 
@@ -541,12 +754,15 @@ impl PublicKey {
         if OLD_PREFIXES.iter().any(|p| s.starts_with(p)) {
             return Err(OLD_KEY.into());
         }
-        if let Some(body) = s.strip_prefix(PUB_PREFIX_AGILE) {
-            let pk = Self::from_raw(&unhex(body)?)?;
-            return if pk.is_agile() { Ok(pk) } else { Err("agile public key has wrong length".into()) };
-        }
-        let pk = Self::from_raw(&unhex(s.strip_prefix(PUB_PREFIX).ok_or("not an HC640 public key")?)?)?;
-        if pk.is_agile() {
+        let (body, kind) = if let Some(body) = s.strip_prefix(PUB_PREFIX_K2) {
+            (body, 2)
+        } else if let Some(body) = s.strip_prefix(PUB_PREFIX_AGILE) {
+            (body, 1)
+        } else {
+            (s.strip_prefix(PUB_PREFIX).ok_or("not an HC640 public key")?, 0)
+        };
+        let pk = Self::from_raw(&unhex(body)?)?;
+        if key_version(pk.agile.as_ref()) != kind {
             return Err("public key has wrong length".into());
         }
         Ok(pk)
@@ -571,6 +787,9 @@ impl PublicKey {
             let a = Agile::parse(&b[BASE..], false)?;
             if let Some(f) = a.part(KemId::Frodo1344, false) {
                 FrodoEk::from_bytes(FRODO, f).map_err(|_| "invalid FrodoKEM public key")?;
+            }
+            if let Some(p) = a.sig_part(SigId::SlhDsaShake256s, false) {
+                slh_dsa::VerifyingKey::<Shake256s>::try_from(p).map_err(|_| "invalid SLH-DSA public key")?;
             }
             pk.agile = Some(a);
         }
@@ -804,7 +1023,7 @@ mod tests {
         for ids in agile_sets() {
             let sk = SecretKey::generate_agile(&ids).unwrap();
             let pk = PublicKey::from_text(&sk.public().to_text()).unwrap();
-            assert!(sk.public().to_text().starts_with(PUB_PREFIX_AGILE));
+            assert!(sk.public().to_text().starts_with(PUB_PREFIX_K2));
             assert_eq!(pk.kems().unwrap(), ids.as_slice());
             let (hdr, master) = encapsulate_agile(&pk).unwrap();
             assert_eq!(hdr.len(), 1 + ids.len() + ids.iter().map(|k| k.ct_len()).sum::<usize>());
@@ -822,12 +1041,13 @@ mod tests {
 
     #[test]
     fn agile_fingerprint_covers_the_set_and_components() {
-        let sk = SecretKey::generate_archive();
+        let archive = [KemId::X25519, KemId::MlKem1024, KemId::Frodo1344];
+        let sk = SecretKey::generate_agile_k1(&archive);
         let raw = sk.public().to_raw();
         let fp = PublicKey::from_raw(&raw).unwrap().fingerprint().unwrap();
         let n = raw.len();
         // Another key's FrodoKEM half: still loads, different fingerprint.
-        let other = SecretKey::generate_archive().public().to_raw();
+        let other = SecretKey::generate_agile_k1(&archive).public().to_raw();
         let mut swapped = raw.clone();
         swapped[n - FRODO_PK_LEN..].copy_from_slice(&other[n - FRODO_PK_LEN..]);
         assert_ne!(PublicKey::from_raw(&swapped).unwrap().fingerprint().unwrap(), fp);
@@ -844,18 +1064,23 @@ mod tests {
 
     #[test]
     fn agile_keys_reject_bad_sets_and_lengths() {
-        let raw = SecretKey::generate_agile(&[KemId::X25519, KemId::MlKem1024]).unwrap().public().to_raw();
+        let raw = SecretKey::generate_agile_k1(&[KemId::X25519, KemId::MlKem1024]).public().to_raw();
         let base = raw.len() - 3;
         for tail in [&[1u8, 2][..], &[2, 2, 1], &[2, 1, 1], &[1, 1], &[2, 1, 4], &[2, 1, 9], &[2, 1, 3], &[9]] {
             let mut b = raw[..base].to_vec();
             b.extend_from_slice(tail);
             assert!(PublicKey::from_raw(&b).is_err(), "tail {tail:?} accepted");
         }
-        // Classic and agile prefixes can't be swapped.
-        let sk = SecretKey::generate_archive();
-        assert!(PublicKey::from_text(&sk.public().to_text().replace(PUB_PREFIX_AGILE, PUB_PREFIX)).is_err());
+        // Classic, K1 and K2 prefixes can't be swapped.
+        let k1 = SecretKey::generate_agile_k1(&[KemId::X25519, KemId::Frodo1344]);
+        let k2 = SecretKey::generate_agile(&[KemId::X25519, KemId::Frodo1344]).unwrap();
+        assert!(PublicKey::from_text(&k1.public().to_text().replace(PUB_PREFIX_AGILE, PUB_PREFIX)).is_err());
+        assert!(PublicKey::from_text(&k1.public().to_text().replace(PUB_PREFIX_AGILE, PUB_PREFIX_K2)).is_err());
+        assert!(PublicKey::from_text(&k2.public().to_text().replace(PUB_PREFIX_K2, PUB_PREFIX_AGILE)).is_err());
+        assert!(PublicKey::from_text(&k2.public().to_text().replace(PUB_PREFIX_K2, PUB_PREFIX)).is_err());
         assert!(PublicKey::from_text(&SecretKey::generate().public().to_text().replace(PUB_PREFIX, PUB_PREFIX_AGILE)).is_err());
-        assert!(SecretKey::from_text(&sk.to_text().replace(SEC_PREFIX_AGILE, SEC_PREFIX)).is_err());
+        assert!(SecretKey::from_text(&k1.to_text().replace(SEC_PREFIX_AGILE, SEC_PREFIX)).is_err());
+        assert!(SecretKey::from_text(&k2.to_text().replace(SEC_PREFIX_K2, SEC_PREFIX_AGILE)).is_err());
         assert!(SecretKey::generate_agile(&[KemId::X25519]).is_err());
     }
 
@@ -881,6 +1106,173 @@ mod tests {
         let other = SecretKey::generate_agile(&[KemId::X25519, KemId::Frodo1344]).unwrap();
         let (h2, _) = encapsulate_agile(&other.public()).unwrap();
         assert!(decapsulate_agile(&sk, &h2).unwrap_err().contains("x25519 + frodo1344"));
+    }
+
+    fn sig_sets() -> Vec<Vec<SigId>> {
+        use SigId::*;
+        vec![
+            vec![Ed25519, MlDsa65],                 // default: same math as a classic key
+            vec![Ed25519, MlDsa87],                 // CNSA 2.0 level
+            vec![Ed25519, MlDsa87, SlhDsaShake256s], // the archive preset
+            vec![MlDsa87, SlhDsaShake256s],         // classical swapped out
+            vec![Ed25519, SlhDsaShake256s],         // lattices swapped out
+            vec![Ed25519, MlDsa65, MlDsa87, SlhDsaShake256s],
+        ]
+    }
+
+    #[test]
+    fn agile_signatures_every_set() {
+        let kdf = crate::format::KdfParams { m_cost_kib: MIN_KEYFILE_M_KIB, t_cost: MIN_KEYFILE_T, lanes: 1 };
+        for ids in sig_sets() {
+            let sk = SecretKey::generate_agile_signed(&[KemId::X25519, KemId::MlKem1024], &ids).unwrap();
+            let pk = PublicKey::from_text(&sk.public().to_text()).unwrap();
+            assert_eq!(pk.sigs().unwrap(), ids.as_slice());
+            assert_eq!(sk.sig_kind(), 2);
+            let block = sk.sign(b"John 3:16").unwrap();
+            assert_eq!(block.len(), sig::block_len(&ids));
+            assert_eq!(sig_block_len(2, &block).unwrap(), block.len());
+            pk.verify(b"John 3:16", &block).unwrap();
+            assert!(pk.verify(b"John 3:17", &block).is_err());
+            // Deterministic signing: same block from both secret-key file forms.
+            assert_eq!(SecretKey::from_text(&sk.to_text()).unwrap().sign(b"John 3:16").unwrap(), block);
+            let prot = SecretKey::from_protected_text(&sk.to_protected_text(b"pw", kdf).unwrap(), b"pw").unwrap();
+            assert_eq!(prot.sigs(), sk.sigs());
+            assert_eq!(prot.public().to_raw(), sk.public().to_raw()); // same seeds, so same signatures
+            // Break each component alone (first and last byte): each must fail on its own.
+            let mut o = FP_LEN + 1 + ids.len();
+            for &k in &ids {
+                for at in [o, o + k.sig_len() - 1] {
+                    let mut bad = block.clone();
+                    bad[at] ^= 1;
+                    assert!(pk.verify(b"John 3:16", &bad).is_err(), "{k} byte {at}");
+                }
+                o += k.sig_len();
+            }
+            // Strip the last component and relabel the set: refused (the set is the key's).
+            let last = *ids.last().unwrap();
+            if ids.len() > 2 {
+                let mut stripped = block[..FP_LEN].to_vec();
+                stripped.extend(sig::set_bytes(&ids[..ids.len() - 1]));
+                stripped.extend_from_slice(&block[FP_LEN + 1 + ids.len()..block.len() - last.sig_len()]);
+                assert!(pk.verify(b"John 3:16", &stripped).is_err());
+            }
+            // Another key with the same set, and a classic key, both refuse it.
+            let other = SecretKey::generate_agile_signed(&[KemId::X25519, KemId::MlKem1024], &ids).unwrap();
+            assert!(other.public().verify(b"John 3:16", &block).unwrap_err().contains("different key"));
+            assert!(SecretKey::generate().public().verify(b"John 3:16", &block).is_err());
+        }
+    }
+
+    #[test]
+    fn agile_signature_is_not_a_classic_one() {
+        // Same Ed25519 + ML-DSA-65 seeds, two formats: neither block verifies under the other key.
+        let k2 = SecretKey::generate_agile(&[KemId::X25519, KemId::MlKem1024]).unwrap();
+        let mut classic = SecretKey::generate();
+        classic.x = k2.x;
+        classic.seed = k2.seed;
+        classic.sign = k2.sign;
+        assert_eq!(classic.sig_kind(), 1);
+        let (a, c) = (k2.sign(b"m").unwrap(), classic.sign(b"m").unwrap());
+        assert_eq!(c.len(), SIG_BLOCK_LEN);
+        assert!(k2.public().verify(b"m", &c).is_err());
+        assert!(classic.public().verify(b"m", &a).is_err());
+        // K1 agile keys still sign the classic way.
+        let k1 = SecretKey::generate_agile_k1(&[KemId::X25519, KemId::Frodo1344]);
+        let k1p = PublicKey::from_text(&k1.public().to_text()).unwrap();
+        assert!(k1.public().to_text().starts_with(PUB_PREFIX_AGILE) && k1p.sigs().is_none());
+        assert_eq!(k1.sig_kind(), 1);
+        k1p.verify(b"m", &k1.sign(b"m").unwrap()).unwrap();
+    }
+
+    #[test]
+    fn agile_sig_set_and_keys_are_in_the_fingerprint() {
+        let kems = [KemId::X25519, KemId::MlKem1024];
+        let sk = SecretKey::generate_agile_signed(&kems, &[SigId::Ed25519, SigId::MlDsa87, SigId::SlhDsaShake256s]).unwrap();
+        let raw = sk.public().to_raw();
+        let fp = sk.public().fingerprint().unwrap();
+        let n = raw.len();
+        // Swap the SLH-DSA public key (last 64 bytes) for another key's: loads, new fingerprint.
+        let other = SecretKey::generate_agile_signed(&kems, &[SigId::Ed25519, SigId::MlDsa87, SigId::SlhDsaShake256s]).unwrap().public().to_raw();
+        let mut swapped = raw.clone();
+        swapped[n - 64..].copy_from_slice(&other[n - 64..]);
+        let swapped = PublicKey::from_raw(&swapped).unwrap();
+        assert_ne!(swapped.fingerprint().unwrap(), fp);
+        assert!(swapped.verify(b"x", &sk.sign(b"x").unwrap()).is_err());
+        // Dropping SLH-DSA from the set (tail rebuilt without it) changes the fingerprint.
+        let base = n - (1 + 1 + 2 + 1 + 3 + 2592 + 64);
+        let mut fewer = raw[..base].to_vec();
+        fewer.extend_from_slice(&[K2_MARK, 2, 1, 2, 2, 1, 3]);
+        fewer.extend_from_slice(&raw[n - 2592 - 64..n - 64]);
+        let fewer = PublicKey::from_raw(&fewer).unwrap();
+        assert_eq!(fewer.sigs().unwrap(), &[SigId::Ed25519, SigId::MlDsa87]);
+        assert_ne!(fewer.fingerprint().unwrap(), fp);
+        // Bad K2 tails: wrong lengths, bad or unsorted sets, one algorithm, unknown IDs.
+        let t = raw[base..].to_vec();
+        // Tail = A2 | n=2 | 1 2 | m=3 | 1 3 4 | ML-DSA-87 pk | SLH-DSA pk.
+        for (at, v) in [(4, 2u8), (4, 1), (4, 9), (5, 3), (6, 1), (6, 9), (7, 5), (7, 3), (2, 4), (0, 0xA3)] {
+            let mut b = raw.clone();
+            b[base + at] = v;
+            assert!(PublicKey::from_raw(&b).is_err(), "tail byte {at} = {v} accepted ({:?})", &t[..8]);
+        }
+        assert!(PublicKey::from_raw(&raw[..n - 1]).is_err());
+        assert!(PublicKey::from_raw(&[raw.as_slice(), &[0]].concat()).is_err());
+        assert!(SecretKey::generate_agile_signed(&kems, &[SigId::MlDsa87]).is_err());
+        assert!(SecretKey::generate_agile_signed(&kems, &[SigId::MlDsa87, SigId::Ed25519]).is_err());
+    }
+
+    /// Pins the agile block construction with the raw primitives, independent of `verify`: what
+    /// each component signs, under which label, in which order.
+    #[test]
+    fn agile_block_is_built_from_the_documented_parts() {
+        let ids = [SigId::Ed25519, SigId::MlDsa65, SigId::MlDsa87, SigId::SlhDsaShake256s];
+        let sk = SecretKey::generate_agile_signed(&[KemId::X25519, KemId::MlKem1024], &ids).unwrap();
+        let block = sk.sign(b"data").unwrap();
+        let fp = sk.public().fingerprint().unwrap();
+        let head = [fp.as_slice(), &[4, 1, 2, 3, 4]].concat();
+        assert_eq!(block[..head.len()], head[..]);
+        let t = [head.as_slice(), b"data"].concat();
+        let (ed, dsa) = sk.sign.unwrap();
+        let a = sk.agile.as_ref().unwrap();
+        let mut o = head.len();
+        let mut next = |n: usize| {
+            o += n;
+            &block[o - n..o]
+        };
+        let ed = ed25519_dalek::SigningKey::from_bytes(&ed).verifying_key();
+        ed.verify_strict(&[b"HC640 agile signature v1".as_slice(), &t].concat(), &ed25519_dalek::Signature::from_bytes(next(64).try_into().unwrap())).unwrap();
+        let ctx = b"HC640 agile signature v1";
+        let v65 = ml_dsa::SigningKey::<MlDsa65>::from_seed(&dsa.into()).verifying_key();
+        assert!(v65.verify_with_context(&t, ctx, &ml_dsa::Signature::try_from(next(3309)).unwrap()));
+        let v87 = mldsa87_key(a.sig_part(SigId::MlDsa87, true).unwrap()).verifying_key();
+        assert!(v87.verify_with_context(&t, ctx, &ml_dsa::Signature::try_from(next(4627)).unwrap()));
+        let slh = slh_key(a.sig_part(SigId::SlhDsaShake256s, true).unwrap());
+        let vs: &slh_dsa::VerifyingKey<Shake256s> = slh.as_ref();
+        vs.try_verify_with_context(&t, ctx, &slh_dsa::Signature::try_from(next(29792)).unwrap()).unwrap();
+        assert_eq!(o, block.len());
+    }
+
+    /// Pins both agile fingerprint labels; expected values computed with Python's hashlib.
+    #[test]
+    fn agile_fingerprint_known_answer() {
+        let base = ([0x11u8; 32], [0x22u8; 1568], [0x33u8; 32], [0x44u8; 1952]);
+        let k2 = [[0xA2, 2, 1, 2, 2, 1, 4].as_slice(), &[0xC4; 64]].concat();
+        assert_eq!(hex(&fingerprint(&base.0, &base.1, &base.2, &base.3, Some(&k2))), "e722b08ab16ee4262116eddfcdae6386c9c19450ed865cff880c1c0838fad599");
+        let k1 = [[2u8, 1, 3].as_slice(), &[0x55; 21520]].concat();
+        assert_eq!(hex(&fingerprint(&base.0, &base.1, &base.2, &base.3, Some(&k1))), "e6c47dde380d3d59253d352a3b13d5f720f50155321bc644eb8a733593d4596a");
+    }
+
+    #[test]
+    fn sig_block_len_reads_its_own_header() {
+        let sk = SecretKey::generate_agile_signed(&[KemId::X25519, KemId::MlKem1024], &[SigId::Ed25519, SigId::MlDsa87]).unwrap();
+        let block = sk.sign(b"m").unwrap();
+        assert_eq!(sig_block_len(2, &[block.as_slice(), b"tail"].concat()).unwrap(), FP_LEN + 3 + 64 + 4627);
+        assert!(sig_block_len(2, &block[..block.len() - 1]).is_err());
+        assert!(sig_block_len(2, &block[..FP_LEN]).is_err());
+        assert!(sig_block_len(1, &block[..SIG_BLOCK_LEN - 1]).is_err());
+        assert!(sig_block_len(3, &block).is_err());
+        let mut bad = block.clone();
+        bad[FP_LEN] = 1;
+        assert!(sig_block_len(2, &bad).is_err());
     }
 
     /// Pins the n-KEM combiner; expected values computed independently with Python's hmac/hashlib.

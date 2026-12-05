@@ -6,9 +6,13 @@
 //! grace period) the owner deletes the epoch secret. From then on, messages sent to that epoch
 //! cannot be decrypted by anyone, even someone who later steals the identity key and passphrase.
 //!
-//! Bundle (text):  "HC640-EPOCH-1:" base64url( epoch_id (16) || not_before (u64) || not_after (u64)
-//!                 || epoch_pub (x25519 32 || mlkem 1568) || identity_pub (3584) || signature block )
-//! Signed data:    "HC640 epoch v1" || everything before the signature block.
+//! Bundle (text):  "HC640-EPOCH-2:" base64url( epoch_id (16) || not_before (u64) || not_after (u64)
+//!                 || epoch_pub (x25519 32 || mlkem 1568) || BE32(len) || identity_pub (len)
+//!                 || signature block )
+//! Signed data:    "HC640 epoch v2" || everything before the signature block.
+//! The identity is length-prefixed so agile identities (any size, any signature set) fit; the
+//! signature block is everything after it and must be exactly what that identity signs.
+//! EPOCH-1 bundles (fixed 3584-byte classic identity, "HC640 epoch v1") are still accepted.
 //!
 //! Stored epoch secret (one file per epoch, sealed under a key derived from the identity):
 //!   "HC640-EPOCH-SECRET-1:" base64url( epoch_id || not_after || nonce (24) || cascade(secret 96) )
@@ -21,9 +25,11 @@ use base64::Engine;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
-const BUNDLE_PREFIX: &str = "HC640-EPOCH-1:";
+const BUNDLE_PREFIX: &str = "HC640-EPOCH-2:";
+const BUNDLE_PREFIX_V1: &str = "HC640-EPOCH-1:";
 const SECRET_PREFIX: &str = "HC640-EPOCH-SECRET-2:"; // v2: HC640 cipher v3
-const SIGN_LABEL: &[u8] = b"HC640 epoch v1";
+const SIGN_LABEL: &[u8] = b"HC640 epoch v2";
+const SIGN_LABEL_V1: &[u8] = b"HC640 epoch v1";
 const STORE_LABEL: &[u8] = b"HC640 epoch store v1";
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
 const ENC_PUB_LEN: usize = pq::X_LEN + pq::EK_LEN;
@@ -32,7 +38,8 @@ const ID_PUB_LEN: usize = pq::X_LEN + pq::EK_LEN + pq::ED_PUB_LEN + pq::DSA_PUB_
 const SKEW: u64 = 600;
 
 pub fn is_bundle(text: &str) -> bool {
-    text.trim().starts_with(BUNDLE_PREFIX)
+    let t = text.trim();
+    t.starts_with(BUNDLE_PREFIX) || t.starts_with(BUNDLE_PREFIX_V1)
 }
 
 fn random<const N: usize>() -> [u8; N] {
@@ -61,12 +68,14 @@ pub fn create(identity: &SecretKey, now: u64, valid_secs: u64) -> Result<(String
     let esk = SecretKey::generate_encryption_only();
     let epoch_id: [u8; 16] = random();
     let not_after = now + valid_secs;
+    let id_raw = identity.public().to_raw();
     let body = [
         epoch_id.as_slice(),
         &now.to_be_bytes(),
         &not_after.to_be_bytes(),
         &esk.enc_public().enc_raw(),
-        &identity.public().to_raw(),
+        &(id_raw.len() as u32).to_be_bytes(),
+        &id_raw,
     ]
     .concat();
     let sig = identity.sign(&[SIGN_LABEL, &body].concat())?;
@@ -85,14 +94,24 @@ pub fn create(identity: &SecretKey, now: u64, valid_secs: u64) -> Result<(String
 
 /// Parses a bundle and checks its signature against the identity inside it, and its validity window.
 pub fn verify(text: &str, now: u64) -> Result<Bundle, String> {
-    let body = text.trim().strip_prefix(BUNDLE_PREFIX).ok_or("not an HC640 epoch key")?;
+    const WRONG_LEN: &str = "corrupt epoch key (wrong length)";
+    let t = text.trim();
+    let (body, v2) = match t.strip_prefix(BUNDLE_PREFIX) {
+        Some(body) => (body, true),
+        None => (t.strip_prefix(BUNDLE_PREFIX_V1).ok_or("not an HC640 epoch key")?, false),
+    };
     let b = B64.decode(body).map_err(|_| "corrupt epoch key")?;
-    let n = 16 + 8 + 8 + ENC_PUB_LEN + ID_PUB_LEN;
-    if b.len() != n + pq::SIG_BLOCK_LEN {
-        return Err("corrupt epoch key (wrong length)".into());
-    }
-    let identity = PublicKey::from_raw(&b[32 + ENC_PUB_LEN..n])?;
-    identity.verify(&[SIGN_LABEL, &b[..n]].concat(), &b[n..]).map_err(|_| "epoch key signature is INVALID: do not use it")?;
+    let id_at = 32 + ENC_PUB_LEN;
+    let (id_start, n) = if v2 {
+        let len = u32::from_be_bytes(b.get(id_at..id_at + 4).ok_or(WRONG_LEN)?.try_into().unwrap()) as usize;
+        (id_at + 4, (id_at + 4).checked_add(len).filter(|&n| n <= b.len()).ok_or(WRONG_LEN)?)
+    } else {
+        (id_at, id_at + ID_PUB_LEN)
+    };
+    let identity = PublicKey::from_raw(b.get(id_start..n).ok_or(WRONG_LEN)?)?;
+    // The identity's own key fixes the block length: verify() rejects anything else.
+    let label = if v2 { SIGN_LABEL } else { SIGN_LABEL_V1 };
+    identity.verify(&[label, &b[..n]].concat(), &b[n..]).map_err(|_| "epoch key signature is INVALID: do not use it")?;
     let bundle = Bundle {
         epoch_id: b[..16].try_into().unwrap(),
         not_before: u64::from_be_bytes(b[16..24].try_into().unwrap()),

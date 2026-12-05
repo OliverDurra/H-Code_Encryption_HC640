@@ -18,8 +18,16 @@ the `main` branch on 2026-11-25.
 | `mldsa_65_sign_seed_test.json` | upstream | `e26b2bb9ab8d45ed570ba6828c7e40b6fa3e1545bb8bc2c449c77531760133e0` | `mldsa65_deterministic_sign_from_seed_wycheproof` |
 | `mldsa_65_verify_test.json` | upstream | `1ca235f61928421a173a171780beb00264ae9155dc33c52a11e1766cc7979034` | `mldsa65_verify_wycheproof` |
 | `hmac_sha256_test.json` | upstream | `2d201cfa61d1bf95e6f5d07d96634b4a348b31e8eaa277ad7c8d09677b7a743f` | `hmac_sha256_wycheproof` |
+| `mldsa_87_sign_seed_test.json` | upstream (2026-12-05) | `6e801c2916fee64e71cd845928513726cdbfe688ef41be4544e472e4d8742c8e` | `mldsa87_deterministic_sign_from_seed_wycheproof` |
+| `mldsa_87_verify_test.json` | upstream (2026-12-05) | `54adffe10f6dad7941ffd97f77ad4e5c85cb3a54d44cf5ce1c95cb1757b9ba14` | `mldsa87_verify_wycheproof` |
 | `frodokem1344shake_kat.txt` | first 4 entries of `FrodoKEM/KAT/PQCkemKAT_43088_shake.rsp`, github.com/microsoft/PQCrypto-LWEKE (pk/sk/ct as SHA-256, ss in full) | `7f1a248561b2eb95c1f7cecd936d989f0431de55e83e266974f59a5866fe54ad` | `frodokem1344shake_official_kat` (NIST AES-256 CTR_DRBG regenerates the randomness) |
 
+
+## NIST ACVP (`acvp/`)
+
+| File | Source | SHA-256 | Used by (`tests/kat.rs`) |
+|---|---|---|---|
+| `slhdsa_shake256s.json` | SLH-DSA-SHAKE-256s groups of `gen-val/json-files/SLH-DSA-{keyGen,sigGen,sigVer}-FIPS205/internalProjection.json`, github.com/usnistgov/ACVP-Server commit `c719d09b` (2026-12-01): all 10 keyGen, the 14 external/pure sigGen (7 deterministic, 7 hedged; signatures as SHA-256), 7 of 14 sigVer (1 valid, 6 invalid) | `3fb52fb9eb308e625c66af73358a7c3558fb2258921bcb4691ed3031b82d741b` | `slhdsa_shake256s_{keygen,sign,verify}_acvp` |
 
 ## Inline vectors (in `kat.rs`)
 

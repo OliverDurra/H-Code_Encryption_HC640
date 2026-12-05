@@ -16,6 +16,8 @@
 //! Plaintext inside the ciphertext:
 //!   0x00 || message                                (unsigned)
 //!   0x01 || signature block (3405) || message      (signed, hybrid ML-DSA-65 + Ed25519)
+//!   0x02 || agile signature block || message       (signed by a K2 agile key: the block names
+//!                                                   its own algorithms, see `sig.rs`)
 //!
 //! Signed data = envelope header (everything before the ciphertext) || signer fingerprint || message.
 //! Binding the header ties the signature to this exact envelope (incl. the recipient's KEM
@@ -419,7 +421,7 @@ pub fn seal_plane(
         Some(sk) => {
             let fp = sk.public().fingerprint().ok_or("signing key file has no signing keys")?;
             let block = sk.sign(&signed_data(&msg, &fp, plaintext))?;
-            msg.push(1);
+            msg.push(sk.sig_kind());
             msg.extend_from_slice(&block);
         }
     }
@@ -498,8 +500,9 @@ pub fn open_plane(secret: Secret, syms: &[Symbol], from: Option<&pq::PublicKey>,
             pt.remove(0);
             Ok(Opened { plaintext: pt, signer: None, verified: false, plane })
         }
-        Some(1) if pt.len() > pq::SIG_BLOCK_LEN => {
-            let message = pt.split_off(1 + pq::SIG_BLOCK_LEN);
+        Some(&kind @ (1 | 2)) => {
+            let n = pq::sig_block_len(kind, &pt[1..]).map_err(|_| "malformed message payload")?;
+            let message = pt.split_off(1 + n);
             let block = &pt[1..];
             let fp: [u8; pq::FP_LEN] = block[..pq::FP_LEN].try_into().unwrap();
             if let Some(pk) = from {
@@ -783,6 +786,36 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// Agile identities sign epoch bundles too (EPOCH-1 had a fixed-size identity and broke).
+    #[test]
+    fn epoch_bundles_from_agile_identities() {
+        use crate::sig::SigId::*;
+        for alice in [
+            pq::SecretKey::generate_archive(),
+            pq::SecretKey::generate_agile_signed(&[crate::kem::KemId::X25519, crate::kem::KemId::MlKem1024], &[Ed25519, MlDsa87]).unwrap(),
+            pq::SecretKey::generate(),
+        ] {
+            let (bundle, _, _, _) = crate::epoch::create(&alice, 1_000_000, 86400).unwrap();
+            assert!(bundle.starts_with("HC640-EPOCH-2:") && crate::epoch::is_bundle(&bundle));
+            let b = crate::epoch::verify(&bundle, 1_000_000).unwrap();
+            assert_eq!(b.identity.fingerprint(), alice.public().fingerprint());
+            // Every byte is covered: flip one in the middle of the identity and at the end.
+            use base64::Engine;
+            let e = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+            let raw = e.decode(bundle.trim().strip_prefix("HC640-EPOCH-2:").unwrap()).unwrap();
+            for at in [40, 32 + 1600 + 4 + 100, raw.len() - 1] {
+                let mut r = raw.clone();
+                r[at] ^= 1;
+                assert!(crate::epoch::verify(&format!("HC640-EPOCH-2:{}", e.encode(&r)), 1_000_000).is_err(), "byte {at}");
+            }
+            // A length prefix pointing past the end, or truncation.
+            let mut r = raw.clone();
+            r[32 + 1600..32 + 1600 + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+            assert!(crate::epoch::verify(&format!("HC640-EPOCH-2:{}", e.encode(&r)), 1_000_000).is_err());
+            assert!(crate::epoch::verify(&format!("HC640-EPOCH-2:{}", e.encode(&raw[..raw.len() - 1])), 1_000_000).is_err());
+        }
+    }
+
     #[test]
     fn epoch_keys_in_multi_recipient_messages() {
         let (alice, bob) = (pq::SecretKey::generate(), pq::SecretKey::generate());
@@ -881,6 +914,29 @@ mod tests {
         let mut b = bytes.clone();
         b[1] = KDF_HYBRID_PQ;
         assert!(open(Secret::Identity(&sk), &glyph::bytes_to_symbols(&b)).is_err());
+    }
+
+    #[test]
+    fn agile_signed_messages() {
+        use crate::sig::SigId::*;
+        let bob = pq::SecretKey::generate();
+        let alice = pq::SecretKey::generate_agile_signed(&[crate::kem::KemId::X25519, crate::kem::KemId::MlKem1024], &[Ed25519, MlDsa87]).unwrap();
+        let ap = alice.public();
+        for pt in [&b""[..], b"Romans 8:28"] {
+            let syms = seal_signed(Secret::Recipient(&bob.public()), &N, &S, FAST, pt, Some(&alice)).unwrap();
+            let o = open_verified(Secret::Identity(&bob), &syms, Some(&ap)).unwrap();
+            assert!(o.verified && o.plaintext == pt && o.signer == ap.fingerprint());
+            // No sender given: still parses the self-describing block and names the signer.
+            let o = open_verified(Secret::Identity(&bob), &syms, None).unwrap();
+            assert!(!o.verified && o.signer == ap.fingerprint() && o.plaintext == pt);
+            // A classic key, or another agile key with the same set, is refused as the sender.
+            assert!(open_verified(Secret::Identity(&bob), &syms, Some(&pq::SecretKey::generate().public())).is_err());
+            let eve = pq::SecretKey::generate_agile_signed(&[crate::kem::KemId::X25519, crate::kem::KemId::MlKem1024], &[Ed25519, MlDsa87]).unwrap();
+            assert!(open_verified(Secret::Identity(&bob), &syms, Some(&eve.public())).unwrap_err().contains("different key"));
+        }
+        // Classic signers still write payload type 1 and verify as before.
+        let syms = seal_signed(Secret::Key(&[1; 32]), &N, &S, FAST, b"x", Some(&bob)).unwrap();
+        assert!(open_verified(Secret::Key(&[1; 32]), &syms, Some(&bob.public())).unwrap().verified);
     }
 
     #[test]
