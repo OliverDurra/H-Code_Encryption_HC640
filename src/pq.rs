@@ -343,6 +343,27 @@ fn slh_key(seed: &[u8]) -> slh_dsa::SigningKey<Shake256s> {
     slh_dsa::SigningKey::<Shake256s>::slh_keygen_internal(&seed[..32], &seed[32..64], &seed[64..])
 }
 
+/// For `formal/` differential tests only: what `Agile::parse` makes of a tail, as
+/// "k=<ids> ke=<len> s=<ids or -> se=<len>". Not part of the API.
+#[doc(hidden)]
+pub fn __formal_parse_tail(b: &[u8], seeds: bool) -> Option<String> {
+    let a = Agile::parse(b, seeds).ok()?;
+    let ids = |v: Vec<u8>| v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
+    Some(format!(
+        "k={} ke={} s={} se={}",
+        ids(a.ids.iter().map(|&k| k as u8).collect()),
+        a.extra.len(),
+        a.sigs.as_ref().map_or("-".into(), |s| ids(s.ids.iter().map(|&k| k as u8).collect())),
+        a.sigs.as_ref().map_or(0, |s| s.extra.len())
+    ))
+}
+
+/// For `formal/` differential tests only: the agile tail of a secret key (seeds form).
+#[doc(hidden)]
+pub fn __formal_secret_tail(sk: &SecretKey) -> Vec<u8> {
+    sk.secret_bytes()[SECRET_LEN..].to_vec()
+}
+
 /// 0 = classic, 1 = K1 agile, 2 = K2 agile (names its signature set).
 fn key_version(a: Option<&Agile>) -> u8 {
     match a {

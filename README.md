@@ -94,6 +94,7 @@ A one-page summary is in [docs/OVERVIEW.md](docs/OVERVIEW.md). The sections belo
 | `tests/` | Wycheproof and RFC vectors (`kat.rs`), HC640's own vectors (`hc640_vectors.rs`) |
 | `reference/python/` | independent implementation from the specs |
 | `proof/` | SAT / MILP active-S-box proofs and the tower-field derivation |
+| `formal/` | Lean 4 proofs that the agile formats are unambiguous and that agile signatures need every algorithm, plus a Lean-vs-Rust differential test ([formal/README.md](formal/README.md)) |
 | `examples/` | cryptanalysis suites, benchmarks, vector and fuzz-corpus generators |
 | `fuzz/` | libFuzzer targets |
 

@@ -1,0 +1,9 @@
+name = "hc640formal"
+defaultTargets = ["HC640", "difftest"]
+
+[[lean_lib]]
+name = "HC640"
+
+[[lean_exe]]
+name = "difftest"
+root = "DiffTest"
