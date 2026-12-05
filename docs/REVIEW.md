@@ -47,6 +47,9 @@ These are the claims we'd like falsified. Each is a claim about the design, not 
   even if the identity key and passphrase are later compromised.
 - **C11 (pairing):** answering a live challenge needs the pairing secret. The duress answer and the
   normal answer can't be told apart from the responder's side (output and timing).
+- **C12 (crypto agility):** for an agile key, the key-exchange secret is secure if **any one** KEM in its
+  set is secure; a signature forgery requires breaking **every** scheme in its signature set; and no
+  message or signature verifies against a key with a different set (`src/kem.rs`, `src/sig.rs`).
 
 ## 3. Reduced-round challenges
 

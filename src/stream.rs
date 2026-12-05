@@ -3,6 +3,7 @@
 //! ```text
 //! header  = "HC640STR" || version (1) || kdf block (kdf byte || params) || nonce_prefix (16)
 //!           || suite (1) || chunk_log2 (1) || signed (1) || plane (1)
+//!           [|| m || sig ids (m)   if signed = 2: a K2 agile signer's set, which fixes the trailer size]
 //! H       = SHA-256(header)
 //! k       = HMAC-SHA256(master, "HC640 stream v2" || plane)
 //! chunk i = suite::seal(suite, k, nonce = nonce_prefix || BE64(i), aad = H || BE64(i) || final, data_i)
@@ -85,7 +86,10 @@ pub fn encrypt<R: Read, W: Write>(
     header.push(VERSION);
     header.extend_from_slice(&block);
     header.extend_from_slice(&prefix);
-    header.extend_from_slice(&[suite as u8, chunk_log2, signer.is_some() as u8, plane as u8]);
+    header.extend_from_slice(&[suite as u8, chunk_log2, signer.map_or(0, |s| s.sig_kind()), plane as u8]);
+    if let Some(ids) = signer.and_then(|s| s.sigs()) {
+        header.extend(crate::sig::set_bytes(ids));
+    }
     let h: [u8; 32] = Sha256::digest(&header).into();
     let k = stream_key(&master, plane);
     out.write_all(&header).map_err(io)?;
@@ -165,16 +169,18 @@ pub fn decrypt<R: Read, W: Write>(secret: Secret, from: Option<&pq::PublicKey>, 
         return Err(format!("unsupported HC640 stream version {}", header[MAGIC.len()]));
     }
     let kdf_byte = header[MAGIC.len() + 1];
-    let count = if format::kdf_is_multi(kdf_byte) {
-        let c = read_exact(&mut input, 1)?;
-        header.extend_from_slice(&c);
-        Some(c[0])
-    } else {
-        None
-    };
-    let plen = format::kdf_params_len(kdf_byte, count).ok_or_else(|| format!("unknown key type {kdf_byte}"))?;
-    header.extend(read_exact(&mut input, plen - count.is_some() as usize + 16 + 4)?);
     let kb = MAGIC.len() + 1;
+    // Multi-recipient and agile headers announce their length in their first bytes: read until
+    // the length is known, then the rest.
+    let plen = loop {
+        let have = header.len() - (kb + 1);
+        match format::kdf_params_need(kdf_byte, &header[kb + 1..])? {
+            Ok(n) => break n,
+            Err(need) => header.extend(read_exact(&mut input, need - have)?),
+        }
+    };
+    let have = header.len() - (kb + 1);
+    header.extend(read_exact(&mut input, plen - have + 16 + 4)?);
     let master = format::kdf_open(&header[kb..kb + 1 + plen], secret)?;
     let rest = &header[kb + 1 + plen..];
     let prefix: [u8; 16] = rest[..16].try_into().unwrap();
@@ -185,9 +191,23 @@ pub fn decrypt<R: Read, W: Write>(secret: Secret, from: Option<&pq::PublicKey>, 
     }
     let signed = match rest[18] {
         0 => false,
-        1 => true,
+        1 | 2 => true,
         _ => return Err("corrupt stream header".into()),
     };
+    let sig_len = match rest[18] {
+        2 => {
+            let ids = loop {
+                let have = header.len() - (kb + 1 + plen + 20);
+                match crate::sig::parse_set_bytes(&header[kb + 1 + plen + 20..])? {
+                    Ok(ids) => break ids,
+                    Err(need) => header.extend(read_exact(&mut input, need - have)?),
+                }
+            };
+            crate::sig::block_len(&ids)
+        }
+        _ => pq::SIG_BLOCK_LEN,
+    };
+    let rest = &header[kb + 1 + plen..];
     if from.is_some() && !signed {
         return Err("stream is NOT signed, but a sender (--from) was required".into());
     }
@@ -199,7 +219,7 @@ pub fn decrypt<R: Read, W: Write>(secret: Secret, from: Option<&pq::PublicKey>, 
     let k = stream_key(&master, plane);
     let ov = suite.overhead();
     let sealed_chunk = (1usize << chunk_log2) + ov;
-    let trailer = if signed { pq::SIG_BLOCK_LEN + ov } else { 0 };
+    let trailer = if signed { sig_len + ov } else { 0 };
 
     // Keep enough look-ahead to know whether the current chunk is the last data chunk.
     let mut buf: Vec<u8> = Vec::with_capacity(sealed_chunk + trailer + 1);
@@ -406,6 +426,37 @@ mod tests {
         let mut c = Count(0, Sha256::new());
         let info = decrypt(Secret::Key(&K), None, None, &sealed[..], &mut c).unwrap();
         assert_eq!((info.bytes, c.0), (size, size));
+    }
+
+    #[test]
+    fn stream_to_agile_key() {
+        let sk = pq::SecretKey::generate_archive();
+        let data = vec![9u8; 5000];
+        let mut s = Vec::new();
+        encrypt(Secret::Recipient(&sk.public()), &S, KdfParams::default(), Suite::CascadeV4, Plane::None, SMALL, None, &data[..], &mut s).unwrap();
+        let mut out = Vec::new();
+        decrypt(Secret::Identity(&sk), None, None, &s[..], &mut out).unwrap();
+        assert_eq!(out, data);
+    }
+
+    #[test]
+    fn stream_signed_by_agile_key() {
+        use crate::sig::SigId::*;
+        let alice = pq::SecretKey::generate_agile_signed(&[crate::kem::KemId::X25519, crate::kem::KemId::MlKem1024], &[MlDsa87, SlhDsaShake256s]).unwrap();
+        let ap = alice.public();
+        for data in [vec![], vec![3u8; 100], vec![4u8; 3 * (1 << SMALL) + 7]] {
+            let s = enc(&data, Suite::CascadeV4, Some(&alice));
+            let mut out = Vec::new();
+            let info = decrypt(Secret::Key(&K), Some(&ap), None, &s[..], &mut out).unwrap();
+            assert!(info.verified && info.signer == ap.fingerprint() && out == data);
+            assert!(dec(&s, None).is_ok());
+            assert!(dec(&s, Some(&pq::SecretKey::generate().public())).is_err());
+            // Truncating the trailer or changing the announced set breaks it.
+            assert!(dec(&s[..s.len() - 1], Some(&ap)).is_err());
+            let mut t = s.clone();
+            t[header_len() + 1] = Ed25519 as u8; // first sig ID: the header is in H, so chunk 0 fails
+            assert!(dec(&t, Some(&ap)).is_err());
+        }
     }
 
     #[test]

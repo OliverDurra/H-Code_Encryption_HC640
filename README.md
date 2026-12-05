@@ -89,7 +89,7 @@ A one-page summary is in [docs/OVERVIEW.md](docs/OVERVIEW.md). The sections belo
 | `src/v4.rs`, `src/cipher.rs` | HC640 v4 (ARX stream cipher) and v3 (SPN block cipher) |
 | `src/aead.rs`, `src/suite.rs` | XHC640-Poly1305 and the cipher suites / cascades |
 | `src/format.rs`, `src/stream.rs` | message and stream formats |
-| `src/pq.rs`, `src/epoch.rs`, `src/pairing.rs`, `src/trust.rs`, `src/words.rs` | keys, forward secrecy, pairing/duress, verification, word list |
+| `src/pq.rs`, `src/kem.rs`, `src/sig.rs`, `src/epoch.rs`, `src/pairing.rs`, `src/trust.rs`, `src/words.rs` | keys, swappable key-exchange and signature algorithms, forward secrecy, pairing/duress, verification, word list |
 | `docs/` | specs, format reference, threat model, review guide, cryptanalysis log and raw outputs |
 | `tests/` | Wycheproof and RFC vectors (`kat.rs`), HC640's own vectors (`hc640_vectors.rs`) |
 | `reference/python/` | independent implementation from the specs |
@@ -286,6 +286,59 @@ Cost: ~1,456 glyphs (1,664 bytes) per recipient.
 signature any one of them can rewrite the message and the others will accept it. A test demonstrates this
 forgery, and shows that requiring the sender's signature (`--from alice.pub`) stops it. HC640 warns when
 you encrypt to several people without `--sign`. Age and DataLock have the same property.
+
+## Crypto agility: choose the math per key
+
+```sh
+hc640 pq-keygen vault --archive                     # X25519 + ML-KEM-1024 + FrodoKEM-1344,
+                                                    #   signed Ed25519 + ML-DSA-87 + SLH-DSA-256s
+hc640 pq-keygen alice --kems x25519,frodo1344       # ML-KEM swapped out
+hc640 pq-keygen bob --sigs ed25519,mldsa87          # ML-DSA-65 swapped for ML-DSA-87
+hc640 encrypt --to vault.pub < records.tar > records.hc
+```
+
+An **agile key** names the set of key exchanges a sender must combine to reach it. Every message
+carries the set, every algorithm's ciphertext, and a key that hashes them all together, so it stays
+secret while **any one** algorithm holds. If one breaks, make a new key without it; old messages
+name their set and still open. The set is in the fingerprint, so nobody can strip an algorithm
+unnoticed, and a message for one set is refused by a key with another.
+
+| ID | Algorithm | Math | Public key | Per message |
+|---|---|---|---|---|
+| 1 | X25519 | elliptic curve (classical) | 32 B | 32 B |
+| 2 | ML-KEM-1024 | module lattice (FIPS 203) | 1.6 KB | 1.6 KB |
+| 3 | FrodoKEM-1344 | plain lattice, no structure | 21.5 KB | 21.7 KB |
+| 4 | HQC-256 | error-correcting codes | **reserved** | |
+
+**HQC is reserved, not shipped.** NIST picked it as the backup to ML-KEM in 2025, but FIPS 207 is not
+published even as a draft, and the official code changed incompatibly in October 2026 (v5.0 to v5.1).
+Every Rust HQC we tested implements an older version and fails the current official vectors. Files
+must stay readable for decades, so HQC goes in when FIPS 207 is final and an implementation passes its
+vectors: one entry in `src/kem.rs` and a known-answer test.
+
+The same holds for **signatures**. An agile key names the signature algorithms it signs with, and
+every one of them must verify, so a forgery needs all of them broken at once. Each signature says
+which algorithms it carries; a verifier refuses any set but the key's own.
+
+| ID | Algorithm | Math | Public key | Per signature |
+|---|---|---|---|---|
+| 1 | Ed25519 | elliptic curve (classical) | 32 B | 64 B |
+| 2 | ML-DSA-65 | module lattice (FIPS 204, cat. 3) | 1.9 KB | 3.3 KB |
+| 3 | ML-DSA-87 | module lattice (FIPS 204, cat. 5) | 2.6 KB | 4.6 KB |
+| 4 | SLH-DSA-SHAKE-256s | hash functions only (FIPS 205, cat. 5) | 64 B | 29.1 KB |
+
+SLH-DSA rests on nothing but SHA-3's security, the most conservative assumption on offer, which is why
+the archive preset carries it. The price: ~1.5 s to sign (release build) and 29 KB per signature.
+ML-DSA-87 is the CNSA 2.0 signature parameter set; using it does **not** make HC640 CNSA 2.0
+compliant (that needs a validated module and CNSA's whole suite). ML-DSA-87 passes the Wycheproof
+vectors and SLH-DSA the NIST ACVP vectors (key generation, signing and verification), in the exact
+modes HC640 uses. New agile keys are `K2` files; `K1` agile keys from before still load and sign
+with Ed25519 + ML-DSA-65.
+
+FrodoKEM is the hedge against attacks on lattice *structure* (the 2026 research target); BSI and
+NLNCSA recommend it, NIST did not standardise it, and CNSA 2.0 does not allow it. The FrodoKEM code
+(`frodo-kem-rs`, pinned) passes the FrodoKEM authors' official vectors. Agile keys can't yet be mixed
+with other recipients in one message (HC640 refuses rather than dropping algorithms).
 
 ## Large files (streaming)
 
