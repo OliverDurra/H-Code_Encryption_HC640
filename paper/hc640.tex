@@ -13,7 +13,7 @@
 
 \title{\HC: A Hybrid Post-Quantum Encryption Tool with Cascaded\\Home-Grown Ciphers, Human Key Verification,\\and a Call for Cryptanalysis}
 \author{\todo{Author name}\\\todo{Affiliation}\\\todo{Contact}}
-\date{Draft, November 2026}
+\date{Draft, December 2026}
 
 \begin{document}
 \maketitle
@@ -23,7 +23,10 @@ We present \HC, an open-source encryption tool for messages and files that combi
 primitives with two new symmetric ciphers. Every security-critical layer is hybrid. Key exchange uses
 ML-KEM-1024 together with X25519; signatures use ML-DSA-65 together with Ed25519; and message encryption
 uses a cascade of XChaCha20-Poly1305 with one of our ciphers under independent keys, so that the
-plaintext stays confidential and authentic if either cipher is secure.
+plaintext stays confidential and authentic if either cipher is secure. \emph{Agile} keys go further and
+name their own algorithm sets: any two or more of X25519, ML-KEM-1024 and FrodoKEM-1344 for key exchange,
+combined so the secret holds while any one does, and any two or more of Ed25519, ML-DSA-65, ML-DSA-87 and
+SLH-DSA-SHAKE-256s for signatures, all of which must verify. Retiring a broken algorithm is a new key.
 
 Our two ciphers are \vfour, a 20-round ARX stream cipher that uses the BLAKE2b permutation in
 ChaCha's keystream construction with a native 192-bit nonce, and \vthree, a 16-round
@@ -60,6 +63,8 @@ above all, the claims we would like others to try to falsify.
 \item \vthree, a wide-trail SPN, with machine-checked exact minima of 5, 9 and 25 active S-boxes over 2, 3
   and 4 rounds, an exhaustive branch-number proof, and a fully bitsliced constant-time implementation
   (\S\ref{sec:v3}).
+\item Crypto agility: keys that name their own key-exchange and signature sets, an $n$-KEM combiner,
+  and self-describing signature blocks that can't be stripped to fewer algorithms (\S\ref{sec:agility}).
 \item Human-facing protocols: spoken fingerprints from a 640-word list, challenge--countersign key
   verification, and live pairing with a duress answer (\S\ref{sec:human}).
 \item A review package: explicit claims, reduced-round challenges, test vectors, an independent Python
@@ -74,8 +79,8 @@ nobody outside the project has reviewed \HC{} yet.
 
 A message passes through four stages:
 \begin{enumerate}
-\item \textbf{sign} with ML-DSA-65 and Ed25519 (both must verify);
-\item \textbf{agree a key} with ML-KEM-1024 and X25519;
+\item \textbf{sign} with ML-DSA-65 and Ed25519 (both must verify; agile keys choose their own set, \S\ref{sec:agility});
+\item \textbf{agree a key} with ML-KEM-1024 and X25519 (or an agile key's set);
 \item \textbf{encrypt} with the default suite, XChaCha20-Poly1305 inside HC640v4-Poly1305;
 \item \textbf{encode} as 640-symbol glyph text, ASCII or a binary stream.
 \end{enumerate}
@@ -119,6 +124,50 @@ Recipients publish short-lived \emph{epoch keys} (ML-KEM-1024 + X25519, default 
 their identity key, in the manner of Signal's signed prekeys \cite{x3dh}. Epoch secrets are deleted after
 a grace period. Messages to a deleted epoch are then unreadable even with the identity key, which we test
 directly. This gives forward secrecy at epoch granularity, not per message, and no post-compromise security.
+Epoch bundles length-prefix the identity key, so agile identities (\S\ref{sec:agility}) can sign them;
+the first bundle format assumed a fixed-size classic identity, and agile identities could not publish
+epoch keys at all until we caught it.
+
+\subsection{Crypto agility}\label{sec:agility}
+The design above fixes one pair of algorithms per layer. If ML-KEM or ML-DSA falls to a structural attack,
+or a regulator demands a different parameter set, a fixed format has no way out. \emph{Agile} keys name
+their own sets by small integer IDs, and the IDs are in the key's fingerprint.
+
+\paragraph{Key exchange.}
+An agile key lists $n \ge 2$ distinct KEMs in ascending ID order, at least one post-quantum:
+X25519 (ID~1), ML-KEM-1024 (2) and FrodoKEM-1344-SHAKE (3) \cite{frodo}; ID~4 is reserved for HQC-256.
+The sender must use exactly that set. With $\mathit{ss}_i$, $\mathit{ct}_i$ and $\mathit{pk}_i$ the
+components' secrets, ciphertexts and public keys,
+\begin{align*}
+R &= \mathrm{SHA256}(\texttt{"HC640 agile recipient v1"} \,\|\, \mathit{pk}_1 \,\|\, \cdots \,\|\, \mathit{pk}_n),\\
+\mathit{master} &= \mathrm{HMAC\text{-}SHA256}(\texttt{"HC640 agile hybrid v1"},\ n \,\|\, \mathit{ids} \,\|\, \mathit{ss}_1 \cdots \mathit{ss}_n \,\|\, \mathit{ct}_1 \cdots \mathit{ct}_n \,\|\, R),
+\end{align*}
+the parallel combiner of \cite{ghp} over $n$ KEMs: IND-CCA if any one component is, in the random-oracle
+model. Each ID fixes its lengths, so the input is unambiguous. A recipient refuses a message whose set
+differs from its key's, so a component can't be dropped in transit. FrodoKEM is the hedge against attacks
+on the algebraic structure of module lattices: it rests on plain LWE, at the cost of a 21.5\,KB public key and
+21.7\,KB per message. Germany's BSI and the Netherlands' NLNCSA recommend it; NIST did not standardise it,
+and CNSA~2.0 does not permit it. An \emph{archive} preset uses all three KEMs for data that must stay
+secret for decades. We reserve, rather than ship, HQC: FIPS~207 is not yet published, the reference
+implementation changed incompatibly in October 2026, and every Rust implementation we tested fails the
+current official vectors. A format that must stay readable for decades should not freeze a moving target.
+
+\paragraph{Signatures.}
+An agile key also lists $m \ge 2$ signature schemes, at least one post-quantum: Ed25519 (ID~1),
+ML-DSA-65 (2), ML-DSA-87 (3) \cite{fips204} and SLH-DSA-SHAKE-256s (4) \cite{fips205}. A signature block
+is $\mathit{fp} \,\|\, m \,\|\, \mathit{ids} \,\|\, \sigma_1 \cdots \sigma_m$, and every component signs
+$T = \mathit{fp} \,\|\, m \,\|\, \mathit{ids} \,\|\, \mathit{data}$ under the label
+\texttt{"HC640 agile signature v1"} (prefixed for Ed25519; as the FIPS~204/205 context string otherwise).
+A verifier requires the block's set to equal the key's, the length to match it exactly, and \emph{every}
+$\sigma_i$ to verify, so a forgery needs all $m$ schemes broken (an AND combiner). Because $T$ includes
+the set and the signer's fingerprint, a block can't be stripped to fewer schemes or moved to another key.
+The block describes its own length, so a reader can locate the message without the signer's key and
+report the signer as unverified. SLH-DSA relies only on the security of SHA-3, the most conservative
+assumption available, and the archive preset carries it alongside Ed25519 and ML-DSA-87; it costs about
+1.5\,s to sign and 29\,KB per signature.
+
+Adding an algorithm is one registry entry and a known-answer test against official vectors. Keys made
+before signature agility still load and sign with the fixed Ed25519 + ML-DSA-65 pair.
 
 \section{\vfour: an ARX stream cipher}\label{sec:v4}
 
@@ -261,9 +310,16 @@ bits, which is ample for one live attempt.
 
 \section{Assurance}\label{sec:assurance}
 \begin{itemize}
-\item \textbf{Standard primitives.} 2\,044 Wycheproof vectors \cite{wycheproof} (X25519, XChaCha20-Poly1305,
-  ML-KEM-1024, Ed25519, ML-DSA-65, HMAC-SHA256) plus RFC/FIPS vectors. Testing \HC's own policy on hostile
+\item \textbf{Standard primitives.} 2\,381 Wycheproof vectors \cite{wycheproof} (X25519, XChaCha20-Poly1305,
+  ML-KEM-1024, Ed25519, ML-DSA-65, ML-DSA-87, HMAC-SHA256) plus RFC/FIPS vectors. Testing \HC's own policy on hostile
   inputs found that low-order X25519 public keys were accepted at parse time; this is fixed.
+\item \textbf{Agile components.} FrodoKEM-1344-SHAKE passes the authors' official known-answer tests,
+  regenerated with NIST's AES-256 CTR\_DRBG from the published seeds. SLH-DSA-SHAKE-256s passes the NIST ACVP
+  vectors for key generation, deterministic and hedged signing, and verification, in the mode \HC{} uses.
+  The $n$-KEM combiner, both agile fingerprint labels and the signature-block construction are pinned by
+  known answers computed independently. Of six deliberate faults injected into the agile code, the tests
+  caught four at once; one (a changed fingerprint label) led us to add a known-answer test, and one was
+  equivalent to the original.
 \item \textbf{\HC's own vectors and an independent implementation.} 47 machine-readable vectors, matched by a
   Python implementation written from the specification alone, which includes its own ChaCha20 and Poly1305.
 \item \textbf{Fuzzing.} 11 libFuzzer targets with round-trip and tamper-rejection properties. The first minute
@@ -282,6 +338,9 @@ We state the claims we would like falsified:
   would be significant.
 \item[\textbf{C4--C11}] Cascade, hybrid KEM, signature binding, multi-recipient, stream, forward-secrecy and
   pairing properties, as stated in the repository's \texttt{docs/REVIEW.md}.
+\item[\textbf{C12}] For an agile key, the key-exchange secret is secure if \emph{any one} KEM in its set is;
+  a signature forgery requires breaking \emph{every} scheme in its set; and no message or signature
+  verifies against a key with a different set.
 \end{itemize}
 Reduced-round variants are exposed in the API for experiments. Specifications, byte-level formats, vectors,
 proofs and every analysis program are in the repository \todo{URL}.
@@ -291,7 +350,10 @@ proofs and every analysis program are in the repository \todo{URL}.
 constants are not, and \vthree{} has seen only our analysis. Single-trail bounds don't cover clustering
 (differentials and linear hulls). Our ARX analysis is a bias test, not a search over trails. Forward secrecy
 is per epoch, and nothing protects against a compromised endpoint. Metadata (sizes, recipient count, epoch
-identifiers) is visible.
+identifiers) is visible. Agile keys can't yet share a multi-recipient message with other keys; \HC{}
+refuses rather than silently dropping algorithms. Agility survives the failure of some algorithms in a set,
+not all of them, and the $n$-KEM combiner's proof is in the random-oracle model. An agile signature is
+only as hard to forge as the strongest scheme in its set; its size and signing time are the sum of all of them.
 
 \section*{Acknowledgements}
 \todo{Disclosure of AI assistance: much of the implementation and analysis tooling was developed with an
@@ -300,6 +362,8 @@ AI coding assistant. State this as your venue and conscience require, and list a
 \begin{thebibliography}{99}\small
 \bibitem{fips203} NIST. \emph{FIPS 203: Module-Lattice-Based Key-Encapsulation Mechanism Standard}. August 2024. doi:10.6028/NIST.FIPS.203.
 \bibitem{fips204} NIST. \emph{FIPS 204: Module-Lattice-Based Digital Signature Standard}. August 2024. doi:10.6028/NIST.FIPS.204.
+\bibitem{fips205} NIST. \emph{FIPS 205: Stateless Hash-Based Digital Signature Standard}. August 2024. doi:10.6028/NIST.FIPS.205.
+\bibitem{frodo} J.~Bos, C.~Costello, L.~Ducas, I.~Mironov, M.~Naehrig, V.~Nikolaenko, A.~Raghunathan, D.~Stebila. \emph{Frodo: Take off the Ring! Practical, Quantum-Secure Key Exchange from LWE}. ACM CCS 2016, pp.~1006--1018. doi:10.1145/2976749.2978425.
 \bibitem{xwing} M.~Barbosa, D.~Connolly, J.~Duarte, A.~Kaiser, P.~Schwabe, K.~Varner, B.~Westerbaan. \emph{X-Wing: The Hybrid KEM You've Been Looking For}. IACR Communications in Cryptology 1(1), 2024. doi:10.62056/a3qj89n4e.
 \bibitem{ghp} F.~Giacon, F.~Heuer, B.~Poettering. \emph{KEM Combiners}. PKC 2018, LNCS 10769, pp.~190--218. doi:10.1007/978-3-319-76578-5\_7.
 \bibitem{c2pri} D.~Connolly, K.~H\"ovelmanns, A.~H\"ulsing, S.~Kousidis, M.~Meijers. \emph{Starfighters --- on the General Applicability of X-Wing}. IACR ePrint 2025/1397.
