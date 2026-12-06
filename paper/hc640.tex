@@ -68,7 +68,8 @@ above all, the claims we would like others to try to falsify.
 \item Human-facing protocols: spoken fingerprints from a 640-word list, challenge--countersign key
   verification, and live pairing with a duress answer (\S\ref{sec:human}).
 \item A review package: explicit claims, reduced-round challenges, test vectors, an independent Python
-  implementation from the specification, fuzzing and Wycheproof testing (\S\ref{sec:assurance}).
+  implementation from the specification, fuzzing, Wycheproof testing, and Lean proofs about the agile formats
+  (\S\ref{sec:assurance}).
 \end{itemize}
 
 \paragraph{What we do not claim.}
@@ -324,6 +325,17 @@ bits, which is ample for one live attempt.
   Python implementation written from the specification alone, which includes its own ChaCha20 and Poly1305.
 \item \textbf{Fuzzing.} 11 libFuzzer targets with round-trip and tamper-rejection properties. The first minute
   found a crash on non-ASCII input and a glyph-decoder malleability bug, both fixed.
+\item \textbf{Machine-checked formats.} A Lean~4 model \cite{lean4} of the agile formats proves, with no
+  unfinished proofs and only Lean's standard axioms, that algorithm sets, agile key tails and epoch bundles
+  have exactly one encoding each; that an accepted agile signature block is the key's fingerprint, the key's
+  own set and one signature per algorithm, each accepted by its verifier, so a block naming any other set is
+  rejected; and that the combiner, recipient and fingerprint inputs are injective, which is the encoding
+  condition the combiner proof of \cite{ghp} relies on. Component signature schemes are abstract and hashes
+  are not modelled. The Lean definitions mirror the Rust by hand; a differential test ties them to the code
+  by requiring both to give the same verdict on about 11\,000 inputs (real keys and blocks, their mutations,
+  random bytes, and every subset of IDs 0--5). A planted bug on either side breaks it. The model also showed
+  that the ``at least one post-quantum algorithm'' rule is currently implied by the others, since each
+  registry has a single classical algorithm.
 \item \textbf{Dependencies.} \texttt{cargo audit} reports no known advisories.
 \end{itemize}
 
@@ -348,7 +360,8 @@ proofs and every analysis program are in the repository \todo{URL}.
 \section{Limitations}
 \HC{} has not been audited. Its ciphers are new: \vfour's core is well studied, but its construction and
 constants are not, and \vthree{} has seen only our analysis. Single-trail bounds don't cover clustering
-(differentials and linear hulls). Our ARX analysis is a bias test, not a search over trails. Forward secrecy
+(differentials and linear hulls). Our ARX analysis is a bias test, not a search over trails. The Lean model covers only the agile formats, and
+its link to the Rust is tested, not proven. Forward secrecy
 is per epoch, and nothing protects against a compromised endpoint. Metadata (sizes, recipient count, epoch
 identifiers) is visible. Agile keys can't yet share a multi-recipient message with other keys; \HC{}
 refuses rather than silently dropping algorithms. Agility survives the failure of some algorithms in a set,
@@ -382,6 +395,7 @@ AI coding assistant. State this as your venue and conscience require, and list a
 \bibitem{stream} V.~T.~Hoang, R.~Reyhanitabar, P.~Rogaway, D.~Viz\'ar. \emph{Online Authenticated-Encryption and its Nonce-Reuse Misuse-Resistance}. CRYPTO 2015, LNCS 9215, pp.~493--517.
 \bibitem{x3dh} M.~Marlinspike, T.~Perrin (ed.). \emph{The X3DH Key Agreement Protocol}. Signal specification, revision 1, 4 November 2016.
 \bibitem{dudect} O.~Reparaz, J.~Balasch, I.~Verbauwhede. \emph{Dude, is my code constant time?} DATE 2017, pp.~1697--1702.
+\bibitem{lean4} L.~de~Moura, S.~Ullrich. \emph{The Lean 4 Theorem Prover and Programming Language}. CADE-28, LNCS 12699, pp.~625--635, 2021. doi:10.1007/978-3-030-79876-5\_37.
 \bibitem{wycheproof} Project Wycheproof (C2SP). \url{https://github.com/C2SP/wycheproof}.
 \end{thebibliography}
 \end{document}
