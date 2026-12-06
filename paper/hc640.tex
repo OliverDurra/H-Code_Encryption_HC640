@@ -12,7 +12,7 @@
 \newcommand{\todo}[1]{\textcolor{red}{[#1]}}
 
 \title{\HC: A Hybrid Post-Quantum Encryption Tool with Cascaded\\Home-Grown Ciphers, Human Key Verification,\\and a Call for Cryptanalysis}
-\author{\todo{Author name}\\\todo{Affiliation}\\\todo{Contact}}
+\author{Oliver Joseph Durra\\CEO, Aeolian Industries\\\texttt{oliver@aeolian-industries.com}}
 \date{Draft, December 2026}
 
 \begin{document}
@@ -355,7 +355,7 @@ We state the claims we would like falsified:
   verifies against a key with a different set.
 \end{itemize}
 Reduced-round variants are exposed in the API for experiments. Specifications, byte-level formats, vectors,
-proofs and every analysis program are in the repository \todo{URL}.
+proofs and every analysis program are in the repository \url{https://github.com/OliverDurra/H-Code_Encryption_HC640}.
 
 \section{Limitations}
 \HC{} has not been audited. Its ciphers are new: \vfour's core is well studied, but its construction and
@@ -369,8 +369,9 @@ not all of them, and the $n$-KEM combiner's proof is in the random-oracle model.
 only as hard to forge as the strongest scheme in its set; its size and signing time are the sum of all of them.
 
 \section*{Acknowledgements}
-\todo{Disclosure of AI assistance: much of the implementation and analysis tooling was developed with an
-AI coding assistant. State this as your venue and conscience require, and list any human reviewers here.}
+We thank Dr.~Michael Mackesy of National University, San Diego, CA, for review and guidance.
+Much of the implementation, test tooling and Lean model was developed with Claude Code, Anthropic's AI
+coding assistant; the author directed the work and is responsible for all claims in this paper.
 
 \begin{thebibliography}{99}\small
 \bibitem{fips203} NIST. \emph{FIPS 203: Module-Lattice-Based Key-Encapsulation Mechanism Standard}. August 2024. doi:10.6028/NIST.FIPS.203.
