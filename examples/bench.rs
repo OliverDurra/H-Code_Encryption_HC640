@@ -11,6 +11,16 @@ fn mbps(bytes: usize, f: impl FnOnce()) -> f64 {
     bytes as f64 / t.elapsed().as_secs_f64() / 1e6
 }
 
+fn short(s: Suite) -> &'static str {
+    match s {
+        Suite::Hc640 => "hc640",
+        Suite::Cascade => "cascade",
+        Suite::V4 => "hc640v4",
+        Suite::CascadeV4 => "cascade-v4",
+        Suite::XChaCha => "xchacha",
+    }
+}
+
 fn main() {
     let key = [7u8; 32];
     let nonce = [1u8; 24];
@@ -50,6 +60,24 @@ fn main() {
             std::hint::black_box(c.encrypt_inout_detached(&nonce.into(), b"", (&mut buf[..]).into()).unwrap());
         });
         println!("{:<14} {:>22.1} {:>24.1}   (v4 / XChaCha = {:.2}x)", format!("{size} B"), v, x, v / x);
+    }
+
+    // Every suite as messages use it (key derivation + every layer), so the cost of the default
+    // cascade against the standard-only suite is measured directly.
+    println!("\n{:<14} {}", "message size", suite::ALL.map(|s| format!("{:>12}", short(s))).join(""));
+    for (size, reps) in [(1024usize, 20_000usize), (64 << 10, 500), (16 << 20, 3)] {
+        let buf = vec![0u8; size];
+        let master = [9u8; 32];
+        let row: Vec<String> = suite::ALL
+            .iter()
+            .map(|&s| {
+                let r = mbps(size * reps, || for _ in 0..reps {
+                    std::hint::black_box(suite::seal(s, &master, &nonce, b"", buf.clone()).unwrap());
+                });
+                format!("{r:>12.1}")
+            })
+            .collect();
+        println!("{:<14} {}   MB/s", format!("{size} B"), row.join(""));
     }
 
     // Raw block throughput: 8-block portable path vs the 16-block wide path (portable and AVX2).

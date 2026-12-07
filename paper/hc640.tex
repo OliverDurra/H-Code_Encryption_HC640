@@ -269,8 +269,11 @@ real attacks would reach roughly 7--8 of its 20 rounds. We raised \vfour{} from 
 \paragraph{Performance.}
 \vfour{} has a hand-written AVX2 path: rotations by 32, 24 and 16 become shuffles, and output uses an
 in-register $4\times4$ transpose. It's tested for equality with the generic code. On a 2.1\,GHz Intel Xeon
-VM, HC640v4-Poly1305 ran at 0.93--1.32$\times$ the speed of the \texttt{chacha20poly1305} Rust crate's
-XChaCha20-Poly1305 across message sizes, with run-to-run variance of about $\pm 20\%$.
+VM, HC640v4-Poly1305 ran at 1.06--1.32$\times$ the speed of the \texttt{chacha20poly1305} Rust crate's
+XChaCha20-Poly1305 across message sizes (earlier runs: 0.93--1.32$\times$; run-to-run variance is about
+$\pm 20\%$), and its raw keystream at 0.95--1.02$\times$. The default cascade encrypts a 256\,MiB file
+through the command-line tool at about 295\,MB/s, against about 400\,MB/s for XChaCha20-Poly1305 alone.
+The unprocessed output, with the machine and toolchain, is in the repository's \texttt{bench/raw/}.
 
 \section{\vthree: a wide-trail SPN}\label{sec:v3}
 
