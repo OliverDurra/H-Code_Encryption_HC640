@@ -62,6 +62,8 @@ pub struct Info {
     pub signer: Option<[u8; pq::FP_LEN]>,
     pub verified: bool,
     pub plane: Plane,
+    /// The cipher suite the stream was sealed with (authenticated: it is in H).
+    pub suite: Suite,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -266,7 +268,7 @@ pub fn decrypt<R: Read, W: Write>(secret: Secret, from: Option<&pq::PublicKey>, 
         return Err(AUTH_FAIL.into());
     }
     out.flush().map_err(io)?;
-    Ok(Info { bytes: total, signer, verified, plane })
+    Ok(Info { bytes: total, signer, verified, plane, suite })
 }
 
 #[cfg(test)]
@@ -303,7 +305,7 @@ mod tests {
                 assert_eq!(s.len(), header_len() + len + chunks * suite.overhead(), "len {len}");
                 let (out, info) = dec(&s, None).unwrap();
                 assert_eq!(out, data, "len {len}");
-                assert_eq!(info.bytes, len as u64);
+                assert_eq!((info.bytes, info.suite), (len as u64, suite));
             }
         }
     }

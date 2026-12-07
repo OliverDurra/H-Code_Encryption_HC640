@@ -198,6 +198,8 @@ pub struct Opened {
     pub verified: bool,
     /// The plane the message was sealed for (authenticated).
     pub plane: Plane,
+    /// The cipher suite the message was sealed with (authenticated).
+    pub suite: Suite,
 }
 
 pub fn seal(
@@ -499,7 +501,7 @@ pub fn open_plane(secret: Secret, syms: &[Symbol], from: Option<&pq::PublicKey>,
                 return Err("message is NOT signed, but a sender (--from) was required".into());
             }
             pt.remove(0);
-            Ok(Opened { plaintext: pt, signer: None, verified: false, plane })
+            Ok(Opened { plaintext: pt, signer: None, verified: false, plane, suite })
         }
         Some(&kind @ (1 | 2)) => {
             let n = pq::sig_block_len(kind, &pt[1..]).map_err(|_| "malformed message payload")?;
@@ -509,7 +511,7 @@ pub fn open_plane(secret: Secret, syms: &[Symbol], from: Option<&pq::PublicKey>,
             if let Some(pk) = from {
                 pk.verify(&signed_data(&msg, &fp, &message), block)?;
             }
-            Ok(Opened { plaintext: message, signer: Some(fp), verified: from.is_some(), plane })
+            Ok(Opened { plaintext: message, signer: Some(fp), verified: from.is_some(), plane, suite })
         }
         _ => Err("malformed message payload".into()),
     }
@@ -696,7 +698,8 @@ mod tests {
         let key = [6u8; 32];
         for suite in suite::ALL {
             let syms = seal_with(suite, Secret::Key(&key), &N, &S, FAST, b"Hallelujah", None).unwrap();
-            assert_eq!(open(Secret::Key(&key), &syms).unwrap(), b"Hallelujah");
+            let o = open_verified(Secret::Key(&key), &syms, None).unwrap();
+            assert_eq!((o.plaintext.as_slice(), o.suite), (b"Hallelujah".as_slice(), suite));
         }
         // Downgrade attempts: relabel the default cascade-v4 message as any other suite -> rejected
         // (the suite byte is in the AAD).

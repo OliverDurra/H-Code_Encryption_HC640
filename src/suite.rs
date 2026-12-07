@@ -6,7 +6,7 @@
 //! Suite 4 (`cascade-v4`, default): XChaCha20-Poly1305 (inner) then HC640v4-Poly1305 (outer).
 //! Suite 5 (`xchacha`):     XChaCha20-Poly1305 only: standard algorithms, no home-grown cipher.
 //!
-//! Suites 1 and 3 rest on a home-grown cipher alone; the CLI warns when they are chosen.
+//! Suites 1 and 3 rest on a home-grown cipher alone; the CLI warns when encrypting with them and when decrypting them.
 //!
 //! Cascades use independent keys:
 //!

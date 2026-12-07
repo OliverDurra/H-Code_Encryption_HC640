@@ -162,6 +162,12 @@ pub struct Reader {
 }
 
 impl Reader {
+    /// The cipher suite this batch was sealed with. Authenticated once any frame opens: the suite
+    /// byte is part of the OPEN frame, and changing it changes the batch key.
+    pub fn suite(&self) -> Suite {
+        self.suite
+    }
+
     /// The OPEN frame is not authenticated by itself: any change to it changes `k`, so no later
     /// frame would open. With `expect`, a batch for another plane is refused up front.
     pub fn open(frame: &[u8], secret: Secret, expect: Option<Plane>, from: Option<&pq::PublicKey>) -> Result<Self, String> {
@@ -426,6 +432,25 @@ mod tests {
         assert!(Reader::open(&open, Secret::Key(&K), Some(Plane::Blue), None).err().unwrap().contains("red plane"));
         let mut r = Reader::open(&open, Secret::Key(&K), Some(Plane::Red), None).unwrap();
         assert_eq!(r.read(&d, None).unwrap(), Event::Message { index: 0, data: b"infra".to_vec() });
+    }
+
+    /// The reader reports the suite, and a relabelled suite byte in OPEN breaks every frame.
+    #[test]
+    fn suite_is_reported_and_bound() {
+        for suite in crate::suite::ALL {
+            let (mut w, open) = Writer::open(Secret::Key(&K), &S, FAST, suite, Plane::None, None).unwrap();
+            let d = w.seal(b"psalm 121").unwrap();
+            let mut r = Reader::open(&open, Secret::Key(&K), None, None).unwrap();
+            assert_eq!(r.suite(), suite);
+            assert_eq!(r.read(&d, None).unwrap(), Event::Message { index: 0, data: b"psalm 121".to_vec() });
+            for other in crate::suite::ALL.into_iter().filter(|&o| o != suite) {
+                let mut bad = open.clone();
+                let at = bad.len() - 3;
+                bad[at] = other as u8;
+                let mut r = Reader::open(&bad, Secret::Key(&K), None, None).unwrap();
+                assert!(r.read(&d, None).is_err(), "{suite:?} relabelled as {other:?} still opened");
+            }
+        }
     }
 
     #[test]

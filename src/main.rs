@@ -204,6 +204,18 @@ fn store() -> std::path::PathBuf {
     trust::default_store().unwrap_or_else(|| die("set HOME or HC640_HOME to keep a trusted-keys list"))
 }
 
+/// Warns, when decrypting, that the data rested on a home-grown cipher alone.
+fn warn_if_home_grown(suite: Suite) {
+    if suite.home_grown_only() {
+        eprintln!(
+            "hc640: WARNING: this was encrypted with {}, a home-grown cipher ALONE. It has had no \
+             independent review, and no standard cipher backs it up. Ask the sender to use the default \
+             (cascade-v4) or --suite xchacha.",
+            suite.name()
+        );
+    }
+}
+
 /// " [verified in person]" or a warning, for a fingerprint.
 fn trust_note(fp: &[u8; 32]) -> &'static str {
     if trust::default_store().is_some_and(|s| trust::is_compromised(&s, fp)) {
@@ -974,6 +986,7 @@ fn main() {
                         die(&format!("a new batch started before the previous one closed ({got} message(s) unverified)"));
                     }
                     let r = batch::Reader::open(&f, keyring_secret(&src, &held), plane, from.as_ref()).unwrap_or_else(|e| die(&e));
+                    warn_if_home_grown(r.suite());
                     if r.plane != Plane::None {
                         eprintln!("hc640: plane: {}", r.plane.name());
                     }
@@ -1059,7 +1072,7 @@ fn main() {
                 }
                 None => Box::new(std::io::BufWriter::with_capacity(1 << 20, &mut out)),
             };
-            let (signer_fp, verified, got_plane) = if stream::is_stream(&head) {
+            let (signer_fp, verified, got_plane, got_suite) = if stream::is_stream(&head) {
                 let k = head.get(stream::MAGIC.len() + 1).and_then(|b| format::kind_of_kdf_byte(*b));
                 if let Some(k) = k {
                     if k != gave {
@@ -1070,7 +1083,7 @@ fn main() {
                 let held = held_epochs(&src, keep_days);
                 let input = std::io::Cursor::new(head).chain(stdin);
                 let info = stream::decrypt(keyring_secret(&src, &held), from.as_ref(), plane, input, &mut sink).unwrap_or_else(|e| fail(e));
-                (info.signer, info.verified, info.plane)
+                (info.signer, info.verified, info.plane, info.suite)
             } else {
                 let mut input = head;
                 stdin.read_to_end(&mut input).unwrap_or_else(|e| fail(e.to_string()));
@@ -1085,13 +1098,14 @@ fn main() {
                 let held = held_epochs(&src, keep_days);
                 let o = format::open_plane(keyring_secret(&src, &held), &syms, from.as_ref(), plane).unwrap_or_else(|e| fail(e));
                 sink.write_all(&o.plaintext).unwrap_or_else(|e| fail(e.to_string()));
-                (o.signer, o.verified, o.plane)
+                (o.signer, o.verified, o.plane, o.suite)
             };
             sink.flush().unwrap_or_else(|e| fail(e.to_string()));
             drop(sink);
             if let (Some(t), Some(p)) = (&tmp, &out_path) {
                 std::fs::rename(t, p).unwrap_or_else(|e| fail(format!("{p}: {e}")));
             }
+            warn_if_home_grown(got_suite);
             if got_plane != Plane::None {
                 eprintln!("hc640: plane: {}", got_plane.name());
             }
