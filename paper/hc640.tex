@@ -114,7 +114,7 @@ With independent keys, confidentiality holds if either layer is IND-CPA, and a f
 tags. We test this property directly: handing the adversary either layer's key still doesn't let it forge
 past the other layer. The suite byte is authenticated, so downgrades are rejected. For users who want
 standard algorithms only, suite~5 is XChaCha20-Poly1305 alone under its own derived key; the suites that
-use one of our ciphers alone exist for testing, and the tool warns when they are chosen.
+use one of our ciphers alone exist for testing, and the tool warns when they are used to encrypt or decrypt.
 
 \subsection{Signatures, recipients, streams}
 Signatures cover the envelope header (which includes the KEM ciphertext), the signer fingerprint and the

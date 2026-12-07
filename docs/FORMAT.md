@@ -40,7 +40,7 @@ suite 5 (xchacha):     out = XChaCha20-Poly1305(k_s, nonce, A, P)               
 Opening checks the outer tag, then the inner tag, each before that layer decrypts. Suite 5 uses no
 home-grown cipher; its key label differs from the cascades' inner key, so a cascade's inner layer is
 never a valid suite-5 message under the same master key. Suites 1 and 3 rest on a home-grown cipher
-alone, and the CLI warns when they are chosen.
+alone; the CLI warns when encrypting with them and when decrypting data sealed with them.
 
 ## 3. Message (format version 11)
 
