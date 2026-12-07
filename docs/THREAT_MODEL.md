@@ -26,8 +26,9 @@
 - **A compromised endpoint:** malware, a keylogger, or memory read by a privileged attacker.
 - **Weak passphrases.** Argon2id slows guessing; it can't make a weak passphrase strong.
 - **Hiding metadata:** message size, recipient count, signed or not, epoch ID, and timing are visible.
-- **Epoch revocation and rollback:** an epoch key can't be revoked before it expires, and an older
-  bundle still inside its validity window is accepted ([ASSURANCE.md](ASSURANCE.md) §4).
+- **Distributing revocations:** a revocation reaches only the senders it is given to (no online
+  directory), and a sender who has never seen a newer epoch can't detect a rollback to an older one
+  ([ASSURANCE.md](ASSURANCE.md) §4).
 - **Post-compromise security:** a stolen identity key can sign new epoch keys until it's replaced.
 - **Physical side channels:** power, EM and cache attacks on shared hardware beyond the timing test.
 - **Deniability:** signed messages are deliberately non-deniable.

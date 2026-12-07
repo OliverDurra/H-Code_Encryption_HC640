@@ -79,6 +79,8 @@ fn main() {
     let (bundle, _, _, _) = hc640::epoch::create(&alice, 999_000, 86400).unwrap();
     put("epoch", "bundle", bundle.as_bytes());
     put("epoch", "bundle_agile", hc640::epoch::create(&dave, 999_000, 86400).unwrap().0.as_bytes());
+    put("epoch", "revoke_epoch", hc640::epoch::revoke(&alice, hc640::epoch::Revoke::Epoch([5; 16]), 999_000).unwrap().as_bytes());
+    put("epoch", "revoke_identity_agile", hc640::epoch::revoke(&dave, hc640::epoch::Revoke::Identity, 999_000).unwrap().as_bytes());
     let eb = hc640::epoch::verify(&bundle, 1_000_000).unwrap();
     let em = format::seal(Secret::EpochRecipient(&eb), &n, &s, fast, b"fs").unwrap();
     put("message_bytes", "epoch", &glyph::symbols_to_bytes(&em).unwrap());

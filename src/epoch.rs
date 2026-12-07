@@ -14,6 +14,19 @@
 //! signature block is everything after it and must be exactly what that identity signs.
 //! EPOCH-1 bundles (fixed 3584-byte classic identity, "HC640 epoch v1") are still accepted.
 //!
+//! Rollback: a sender remembers, per identity, the newest epoch it has used (by `not_before`, which
+//! is the epoch's creation time) and refuses an older one. Newer epochs therefore supersede older
+//! ones for any sender that has seen them. A sender that has never seen the newer epoch can't tell.
+//!
+//! Revocation (text):  "HC640-REVOKE-1:" base64url( kind (1) || issued (u64) || target (16)
+//!                     || BE32(len) || identity_pub (len) || signature block )
+//! Signed data:        "HC640 epoch revoke v1" || everything before the signature block.
+//!   kind 1: revoke the epoch whose epoch_id = target.
+//!   kind 2: revoke every epoch of this identity with not_before < issued (target all zero).
+//!   kind 3: revoke the identity itself: refuse its epochs and its long-term key (target all zero).
+//! A revocation never expires. Senders import it and keep it in their local state; there is no
+//! online directory, so it reaches only the senders it is given to.
+//!
 //! Stored epoch secret (one file per epoch, sealed under a key derived from the identity):
 //!   "HC640-EPOCH-SECRET-1:" base64url( epoch_id || not_after || nonce (24) || cascade(secret 96) )
 //!   not_after is readable without the passphrase (authenticated as AAD), so expired epochs can
@@ -31,6 +44,8 @@ const SECRET_PREFIX: &str = "HC640-EPOCH-SECRET-2:"; // v2: HC640 cipher v3
 const SIGN_LABEL: &[u8] = b"HC640 epoch v2";
 const SIGN_LABEL_V1: &[u8] = b"HC640 epoch v1";
 const STORE_LABEL: &[u8] = b"HC640 epoch store v1";
+const REVOKE_PREFIX: &str = "HC640-REVOKE-1:";
+const REVOKE_LABEL: &[u8] = b"HC640 epoch revoke v1";
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
 const ENC_PUB_LEN: usize = pq::X_LEN + pq::EK_LEN;
 const ID_PUB_LEN: usize = pq::X_LEN + pq::EK_LEN + pq::ED_PUB_LEN + pq::DSA_PUB_LEN;
@@ -94,6 +109,18 @@ pub fn create(identity: &SecretKey, now: u64, valid_secs: u64) -> Result<(String
 
 /// Parses a bundle and checks its signature against the identity inside it, and its validity window.
 pub fn verify(text: &str, now: u64) -> Result<Bundle, String> {
+    let bundle = verify_signature(text)?;
+    if bundle.not_before > now + SKEW {
+        return Err("this epoch key is not valid yet (check clocks)".into());
+    }
+    if bundle.not_after <= now {
+        return Err("this epoch key has EXPIRED: ask them for a fresh one (hc640 epoch new)".into());
+    }
+    Ok(bundle)
+}
+
+/// Parses a bundle and checks only its signature, not its validity window (to revoke it, say).
+pub fn verify_signature(text: &str) -> Result<Bundle, String> {
     const WRONG_LEN: &str = "corrupt epoch key (wrong length)";
     let t = text.trim();
     let (body, v2) = match t.strip_prefix(BUNDLE_PREFIX) {
@@ -119,13 +146,156 @@ pub fn verify(text: &str, now: u64) -> Result<Bundle, String> {
         key: PublicKey::enc_from_raw(&b[32..32 + ENC_PUB_LEN])?,
         identity,
     };
-    if bundle.not_before > now + SKEW {
-        return Err("this epoch key is not valid yet (check clocks)".into());
-    }
-    if bundle.not_after <= now {
-        return Err("this epoch key has EXPIRED: ask them for a fresh one (hc640 epoch new)".into());
-    }
     Ok(bundle)
+}
+
+/// What a revocation withdraws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Revoke {
+    /// One epoch, by its epoch_id.
+    Epoch([u8; 16]),
+    /// Every epoch created before the revocation was issued.
+    Before,
+    /// The identity key itself, and with it every epoch.
+    Identity,
+}
+
+/// A verified revocation statement.
+pub struct Revocation {
+    pub what: Revoke,
+    pub issued: u64,
+    pub identity: PublicKey,
+}
+
+impl std::fmt::Debug for Revocation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Revocation({:?}, issued {})", self.what, self.issued)
+    }
+}
+
+impl Revocation {
+    pub fn fingerprint(&self) -> [u8; 32] {
+        self.identity.fingerprint().expect("verified revocations have a signing identity")
+    }
+}
+
+pub fn is_revocation(text: &str) -> bool {
+    text.trim().starts_with(REVOKE_PREFIX)
+}
+
+/// Signs a revocation with the identity key.
+pub fn revoke(identity: &SecretKey, what: Revoke, now: u64) -> Result<String, String> {
+    let (kind, target) = match what {
+        Revoke::Epoch(id) => (1u8, id),
+        Revoke::Before => (2, [0; 16]),
+        Revoke::Identity => (3, [0; 16]),
+    };
+    let id_raw = identity.public().to_raw();
+    let body = [&[kind][..], &now.to_be_bytes(), &target, &(id_raw.len() as u32).to_be_bytes(), &id_raw].concat();
+    let sig = identity.sign(&[REVOKE_LABEL, &body].concat())?;
+    Ok(format!("{REVOKE_PREFIX}{}\n", B64.encode([body.as_slice(), &sig].concat())))
+}
+
+/// Parses a revocation and checks its signature against the identity inside it.
+pub fn verify_revocation(text: &str) -> Result<Revocation, String> {
+    const BAD: &str = "corrupt revocation";
+    let b = B64.decode(text.trim().strip_prefix(REVOKE_PREFIX).ok_or("not an HC640 revocation")?).map_err(|_| BAD)?;
+    let len = u32::from_be_bytes(b.get(25..29).ok_or(BAD)?.try_into().unwrap()) as usize;
+    let n = 29usize.checked_add(len).filter(|&n| n <= b.len()).ok_or(BAD)?;
+    let identity = PublicKey::from_raw(&b[29..n])?;
+    identity.verify(&[REVOKE_LABEL, &b[..n]].concat(), &b[n..]).map_err(|_| "revocation signature is INVALID: ignore it")?;
+    let target: [u8; 16] = b[9..25].try_into().unwrap();
+    let what = match b[0] {
+        1 => Revoke::Epoch(target),
+        2 | 3 if target != [0; 16] => return Err(BAD.into()),
+        2 => Revoke::Before,
+        3 => Revoke::Identity,
+        _ => return Err("unknown revocation kind".into()),
+    };
+    Ok(Revocation { what, issued: u64::from_be_bytes(b[1..9].try_into().unwrap()), identity })
+}
+
+/// A sender's memory of epochs it has used and revocations it has imported: one plain-text file,
+/// appended to, never rewritten. Lines:
+///   seen <fp> <not_before> <epoch_id>     revoke-epoch <fp> <epoch_id>
+///   revoke-before <fp> <time>             revoke-identity <fp>
+pub struct SenderState {
+    path: PathBuf,
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+impl SenderState {
+    pub fn at(path: PathBuf) -> Self {
+        SenderState { path }
+    }
+
+    fn lines_for(&self, fp: &[u8; 32]) -> Vec<Vec<String>> {
+        let want = hex(fp);
+        std::fs::read_to_string(&self.path)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.split_whitespace().map(str::to_string).collect::<Vec<_>>())
+            .filter(|w| w.len() >= 2 && w[1] == want)
+            .collect()
+    }
+
+    fn append(&self, line: &str) -> Result<(), String> {
+        use std::io::Write;
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&self.path).map_err(|e| format!("{}: {e}", self.path.display()))?;
+        writeln!(f, "{line}").and_then(|_| f.sync_all()).map_err(|e| e.to_string())
+    }
+
+    /// True if the identity with this fingerprint was revoked by its owner.
+    pub fn identity_revoked(&self, fp: &[u8; 32]) -> bool {
+        self.lines_for(fp).iter().any(|w| w[0] == "revoke-identity")
+    }
+
+    /// Records a verified revocation.
+    pub fn import(&self, r: &Revocation) -> Result<(), String> {
+        let fp = hex(&r.fingerprint());
+        self.append(&match r.what {
+            Revoke::Epoch(id) => format!("revoke-epoch {fp} {}", hex(&id)),
+            Revoke::Before => format!("revoke-before {fp} {}", r.issued),
+            Revoke::Identity => format!("revoke-identity {fp}"),
+        })
+    }
+
+    /// Refuses a revoked epoch, an epoch of a revoked identity, or an epoch older than the newest one
+    /// already used for that identity (rollback). Otherwise records it as seen.
+    pub fn accept(&self, b: &Bundle) -> Result<(), String> {
+        let fp = b.identity.fingerprint().ok_or("epoch identity has no fingerprint")?;
+        let id = hex(&b.epoch_id);
+        let (mut newest, mut seen): (Option<u64>, bool) = (None, false);
+        for w in self.lines_for(&fp) {
+            match (w[0].as_str(), w.get(2), w.get(3)) {
+                ("revoke-identity", _, _) => return Err("this identity was REVOKED by its owner: do not use it".into()),
+                ("revoke-epoch", Some(e), _) if *e == id => return Err("this epoch key was REVOKED by its owner: ask them for a fresh one".into()),
+                ("revoke-before", Some(t), _) if t.parse::<u64>().is_ok_and(|t| b.not_before < t) => {
+                    return Err("this epoch key was REVOKED by its owner (every epoch before a newer one): ask them for a fresh one".into())
+                }
+                ("seen", Some(t), Some(e)) => {
+                    if let Ok(t) = t.parse::<u64>() {
+                        seen |= *e == id;
+                        newest = newest.max(Some(t));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if newest.is_some_and(|t| b.not_before < t) {
+            return Err("this epoch key is OLDER than one you've already used for this person (possible rollback): ask them for their current one".into());
+        }
+        if seen {
+            return Ok(());
+        }
+        self.append(&format!("seen {} {} {id}", hex(&fp), b.not_before))
+    }
 }
 
 /// An epoch secret loaded from the local store.
@@ -268,6 +438,69 @@ mod tests {
         // Eve signs her own bundle: valid, but it names EVE's identity (the trust check catches that).
         let (eb, _, _, _) = create(&eve, 1_000_000, 86400).unwrap();
         assert_eq!(verify(&eb, 1_000_000).unwrap().identity.fingerprint(), eve.public().fingerprint());
+    }
+
+    #[test]
+    fn revocations_sign_verify_and_reject_tampering() {
+        let alice = SecretKey::generate();
+        for what in [Revoke::Epoch([7; 16]), Revoke::Before, Revoke::Identity] {
+            let r = verify_revocation(&revoke(&alice, what, 5_000).unwrap()).unwrap();
+            assert_eq!((r.what, r.issued, r.fingerprint()), (what, 5_000, alice.public().fingerprint().unwrap()));
+        }
+        let text = revoke(&alice, Revoke::Epoch([7; 16]), 5_000).unwrap();
+        let raw = B64.decode(text.trim().strip_prefix(REVOKE_PREFIX).unwrap()).unwrap();
+        // Any changed byte (kind, time, target, identity, signature) is refused.
+        for at in [0, 1, 9, 24, 29, raw.len() - 1] {
+            let mut r = raw.clone();
+            r[at] ^= 1;
+            assert!(verify_revocation(&format!("{REVOKE_PREFIX}{}", B64.encode(&r))).is_err(), "byte {at}");
+        }
+        // Kinds 2 and 3 must have a zero target (one encoding each), even when correctly signed.
+        let id_raw = alice.public().to_raw();
+        let body = [&[2u8][..], &5_000u64.to_be_bytes(), &[1; 16], &(id_raw.len() as u32).to_be_bytes(), &id_raw].concat();
+        let sig = alice.sign(&[REVOKE_LABEL, &body].concat()).unwrap();
+        assert!(verify_revocation(&format!("{REVOKE_PREFIX}{}", B64.encode([body, sig].concat()))).is_err());
+        // An epoch bundle's signature is not accepted as a revocation's, or the reverse.
+        let (bundle, _, _, _) = create(&alice, 1_000_000, 86400).unwrap();
+        assert!(verify_revocation(&bundle.replace(BUNDLE_PREFIX, REVOKE_PREFIX)).is_err());
+        assert!(verify(&text.replace(REVOKE_PREFIX, BUNDLE_PREFIX), 1_000_000).is_err());
+    }
+
+    #[test]
+    fn sender_state_refuses_rollback_and_revoked_epochs() {
+        let alice = SecretKey::generate();
+        let bob = SecretKey::generate();
+        let d = tmpdir("state");
+        let st = SenderState::at(d.join("epoch-state"));
+        let now = 10_000_000;
+        let (old, _, old_id, _) = create(&alice, now, 7 * 86400).unwrap();
+        let (new, _, _, _) = create(&alice, now + 3600, 7 * 86400).unwrap();
+        let (old, new) = (verify(&old, now + 7200).unwrap(), verify(&new, now + 7200).unwrap());
+        // Old then new is fine; once the new one is used, the old one is refused (rollback).
+        st.accept(&old).unwrap();
+        st.accept(&new).unwrap();
+        st.accept(&new).unwrap();
+        assert!(st.accept(&old).unwrap_err().contains("OLDER"));
+        // Another identity's state is separate.
+        let (b, _, _, _) = create(&bob, now, 86400).unwrap();
+        st.accept(&verify(&b, now + 10).unwrap()).unwrap();
+        // Revoking one epoch.
+        let st2 = SenderState::at(d.join("state2"));
+        st2.import(&verify_revocation(&revoke(&alice, Revoke::Epoch(old_id), now).unwrap()).unwrap()).unwrap();
+        assert!(st2.accept(&old).unwrap_err().contains("REVOKED"));
+        st2.accept(&new).unwrap();
+        // Revoking everything before a time: older epochs refused, newer ones accepted.
+        let st3 = SenderState::at(d.join("state3"));
+        st3.import(&verify_revocation(&revoke(&alice, Revoke::Before, now + 1).unwrap()).unwrap()).unwrap();
+        assert!(st3.accept(&old).unwrap_err().contains("REVOKED"));
+        st3.accept(&new).unwrap();
+        // Revoking the identity: every epoch refused, and the identity is reported revoked.
+        let st4 = SenderState::at(d.join("state4"));
+        st4.import(&verify_revocation(&revoke(&alice, Revoke::Identity, now).unwrap()).unwrap()).unwrap();
+        assert!(st4.accept(&new).unwrap_err().contains("REVOKED"));
+        assert!(st4.identity_revoked(&alice.public().fingerprint().unwrap()));
+        assert!(!st4.identity_revoked(&bob.public().fingerprint().unwrap()));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

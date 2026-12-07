@@ -21,7 +21,7 @@ can't establish the property.
 | **C7** fixed signatures EUF-CMA if either Ed25519 or ML-DSA-65 is | **AND-combiner theorem** (paper, §2), standard model | `signed_messages`, `signature_bound_to_envelope`; Wycheproof (Ed25519 strict, ML-DSA-65) | Independent keys; keys used only by HC640 (§3 below) | SUF-CMA is **not** claimed |
 | **C8** multi-recipient | — | `multiple_recipients`, `stanza_cannot_be_moved_to_another_message`, `recipient_forgery_needs_signatures_to_stop` | C6 per stanza | A written proof |
 | **C9** streams detect reorder/truncate/extend/splice | — | `rejects_truncation_reordering_appending_flips`, `splicing_between_streams_fails`, `every_bit_flip_in_every_frame_is_caught` | C2 / C5 | A written proof |
-| **C10** forward secrecy per epoch | — | `forward_secrecy_epoch_messages` | Secrets are really deleted (best effort; SSDs, backups) | Freshness, rollback and revocation (§4) |
+| **C10** forward secrecy per epoch | — | `forward_secrecy_epoch_messages` | Secrets are really deleted (best effort; SSDs, backups); revocations reach the senders (§4) | A written proof; an online way to distribute revocations |
 | **C11** pairing / duress | — | `live_challenge_response`, `reflection_fails`, `record_slots`; timing measured (309 vs 313 ms) | HMAC-SHA256 is a PRF; one live attempt per challenge | Rate limiting is the user's procedure, not enforced in code; human-factors testing |
 | **C12** agility | Lean: canonical encodings, `verify_sound`, `verify_rejects_other_set`, injective combiner/fingerprint inputs ([formal/](../formal/)); AND-combiner theorem for signatures; GHP for KEMs | Differential test, Rust vs Lean, ≈ 11,000 inputs, 0 mismatches; KATs for every component | Rust behaves as the Lean model (tested, not proven) | Aeneas translation of the Rust; KEM combiner proof in the standard model |
 
@@ -47,7 +47,8 @@ block is the key's fingerprint, the key's own set and one signature per algorith
 its verifier. They do **not** show:
 
 - that any hash is collision-resistant or any signature scheme unforgeable (both are abstract);
-- that an epoch bundle that parses is fresh, unrevoked or not rolled back;
+- that an epoch bundle that parses is fresh, unrevoked or not rolled back (the code checks those,
+  but the checks are tested, not proven, and revocations are not modelled);
 - that the Rust implements the model (the differential test covers about 11,000 inputs, not all);
 - anything about the ciphers, streams, batches, pairing or the classic (non-agile) formats.
 
@@ -56,7 +57,7 @@ its verifier. They do **not** show:
 | # | Assumption | Where it is used | Status in the code |
 |---|---|---|---|
 | A1 | The OS random generator (`getrandom`) is sound | every key, nonce and salt | Each component seed is drawn separately, so component keys are independent |
-| A2 | Component signing keys are used only by HC640's signing function | AND-combiner theorem | Holds inside HC640. One key signs four kinds of data, each with a distinct prefix: messages (version byte 11), stream headers (`HC640STR`), batch closings (`HC640 batch close v1`), epoch bundles (`HC640 epoch v2`/`v1`). Breaks if secrets are exported to other software |
+| A2 | Component signing keys are used only by HC640's signing function | AND-combiner theorem | Holds inside HC640. One key signs five kinds of data, each with a distinct prefix: messages (version byte 11), stream headers (`HC640STR`), batch closings (`HC640 batch close v1`), epoch bundles (`HC640 epoch v2`/`v1`), revocations (`HC640 epoch revoke v1`). Breaks if secrets are exported to other software |
 | A3 | HMAC-SHA256 is a PRF; SHA-256 is collision-resistant | key derivation, combiners, fingerprints | Standard |
 | A4 | Random-oracle model | the n-KEM combiner (GHP) | Standard for this combiner |
 | A5 | The user checks fingerprints (spoken words) before trusting a key | all authentication | Enforced only as a warning: unverified keys are flagged, not refused |
@@ -71,16 +72,26 @@ one key are one signer, not several approvals.
 
 Epoch bundles, as the code stands:
 
-- **Enforced:** the signature by the identity inside the bundle; `not_before − 600 s ≤ now < not_after`;
-  the identity's trust state is shown; expired epoch secrets are deleted after `keep_days`.
+- **Enforced:**
+  - the signature by the identity inside the bundle, and `not_before − 600 s ≤ now < not_after`;
+  - the identity's trust state is shown;
+  - expired epoch secrets are deleted after `keep_days`;
+  - **rollback:** each sender remembers the newest epoch it has used per identity and refuses an
+    older one, so a newer epoch supersedes the older ones for that sender;
+  - **revocation:** the owner signs a revocation of one epoch, of every epoch made before a time, or
+    of the whole identity. A sender who imports it refuses the revoked epochs (and, for the
+    identity, its long-term key) and flags its signatures REVOKED.
+
+  Tested: `sender_state_refuses_rollback_and_revoked_epochs`,
+  `revocations_sign_verify_and_reject_tampering`, the CLI end to end, and the `epoch` fuzz target
+  (bundles and revocations).
 - **Not enforced:**
   - **Binding to an expected identity.** A bundle carries its own identity key. The sender sees
     that key's fingerprint and trust state but isn't stopped if it's unverified.
-  - **Rollback.** An older bundle still inside its validity window is accepted. Nothing makes a
-    newer epoch supersede an older one, so the exposure window is the full validity period plus
-    `keep_days`, not the time since the latest epoch.
-  - **Revocation.** There is no way to revoke an epoch or identity key for other people before it
-    expires. The "compromised" mark (set by a duress signal) is local to one machine.
+  - **Reach.** There is no online directory. A revocation protects only the senders it is given to,
+    and a sender who has never seen the newer epoch can't detect a rollback to an older one.
+  - **Revocation by a thief.** Whoever holds the identity key can revoke it. That denies service;
+    it reveals nothing.
 - **Messages.** Replaying a whole message is not detected. Replay *within* a stream or batch is.
 
 ## 5. Keys, secrets, randomness and errors
@@ -100,7 +111,7 @@ Epoch bundles, as the code stands:
 
 1. Independent cryptanalysis of v4 and v3, and an independent protocol review.
 2. Written proofs for C5, C8 and C9.
-3. Epoch rollback and revocation: decide whether to add a sequence number per identity and a signed
-   revocation statement, or to document the current limits as final.
+3. A way to distribute revocations and current epochs beyond hand delivery (for example, a signed
+   feed the owner publishes), and the revocation parser in the Lean model.
 4. Optionally refuse unverified keys, rather than warn, when the user asks for it.
 5. An Aeneas translation of the agile Rust code into Lean, so the model is the code.

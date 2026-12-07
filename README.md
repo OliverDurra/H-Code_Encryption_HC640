@@ -264,11 +264,29 @@ Limits:
 - **Window, not per-message.** Forward secrecy is per epoch (days), not per message. Signal's ratchet is
   per message, but needs both sides online.
 - **No post-compromise security.** A thief with `alice.sec` can sign new epoch keys and read *future*
-  messages until Alice notices. Forward secrecy protects the past only.
+  messages until Alice notices and revokes the identity (below). Forward secrecy protects the past only.
 - **Deletion is best effort.** Overwriting can't reach SSD wear-levelled copies, filesystem journals,
   snapshots or backups of `~/.hc640/epochs`. Keep that directory out of backups.
 - **Senders need a current bundle.** Alice must publish a fresh one before the old one expires.
   The epoch ID in a message shows which epoch (roughly when) it was sent to.
+
+**Rollback and revocation.** Each sender remembers the newest epoch key it has used for each person and
+refuses an older one, so a newer epoch supersedes the older ones for everyone who has seen it. If an
+epoch secret or the identity key may be exposed, Alice revokes it, and each sender imports the
+revocation:
+
+```sh
+hc640 epoch revoke --identity alice.sec alice.epoch > revoke.txt     # one epoch key
+hc640 epoch revoke --identity alice.sec --older > revoke.txt         # every epoch key made before now
+hc640 epoch revoke --identity alice.sec --whole-identity > revoke.txt  # alice.sec itself
+hc640 epoch import-revocation revoke.txt                             # each sender
+```
+
+After that, encrypting to a revoked epoch key (or, for `--whole-identity`, to any of Alice's keys) is
+refused, and her signatures are flagged REVOKED. The limits: there's no online directory, so a
+revocation reaches only the senders Alice gives it to, and a sender who has never seen her newer epoch
+can't detect a rollback to an older one. A thief holding `alice.sec` can also revoke it; that denies
+service but reveals nothing. State lives in `~/.hc640/epoch-state`.
 
 ## Multiple recipients
 

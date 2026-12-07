@@ -49,7 +49,8 @@ Each line names the Rust it models.
   gap; it is not done.
 - **The epoch bundle parser** is not in the differential test: the Rust split is inline in
   `epoch::verify`, so it is covered only by the Rust unit tests.
-- **The classic (non-agile) formats, the ciphers, streams, batches, pairing.** Not modelled.
+- **The classic (non-agile) formats, the ciphers, streams, batches, pairing, epoch revocations and the
+  sender's rollback state.** Not modelled.
 
 ## Findings
 

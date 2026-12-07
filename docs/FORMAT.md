@@ -240,6 +240,27 @@ stored secret = "HC640-EPOCH-SECRET-2:" base64url( epoch_id || not_after || nonc
 Senders verify the signature, require `not_before − 600 s ≤ now < not_after`, and apply the identity's
 trust state. Owners delete stored secrets once `not_after + keep_days` has passed.
 
+```
+revocation = "HC640-REVOKE-1:" base64url( kind (1) || issued (u64) || target (16)
+             || u32(len) || identity public key raw (len) || signature block )
+signature block (the identity's own kind) over "HC640 epoch revoke v1" || everything before it
+kind 1: revoke the epoch with epoch_id = target
+kind 2: revoke every epoch of this identity with not_before < issued      (target must be all zero)
+kind 3: revoke the identity itself, its epochs and its long-term key      (target must be all zero)
+```
+
+Senders keep a local, append-only state file (`epoch-state`, next to the trust file):
+
+```
+seen <fp> <not_before> <epoch_id>    revoke-epoch <fp> <epoch_id>
+revoke-before <fp> <issued>          revoke-identity <fp>
+```
+
+Before encrypting to a bundle, a sender refuses it if a revocation covers it or if its `not_before`
+is older than the newest epoch already seen for that identity (rollback); otherwise it records the
+bundle as seen. An identity revoked with kind 3 is also refused as a long-term `.pub` recipient, and its
+signatures are reported as REVOKED. Revocations never expire.
+
 ## 8. Pairing (live challenge-response)
 
 ```

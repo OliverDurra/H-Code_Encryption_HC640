@@ -132,7 +132,11 @@ a grace period. Messages to a deleted epoch are then unreadable even with the id
 directly. This gives forward secrecy at epoch granularity, not per message, and no post-compromise security.
 Epoch bundles length-prefix the identity key, so agile identities (\S\ref{sec:agility}) can sign them;
 the first bundle format assumed a fixed-size classic identity, and agile identities could not publish
-epoch keys at all until we caught it.
+epoch keys at all until we caught it. Each sender remembers the newest epoch it has used for each
+identity and refuses an older one, so a newer epoch supersedes the rest (rollback protection). The owner
+can sign a revocation of one epoch, of every epoch made before a given time, or of the identity itself;
+a sender who imports it refuses what it covers. There is no online directory, so a revocation protects
+only the senders it reaches, and a sender who has never seen a newer epoch can't detect a rollback.
 
 \subsection{Crypto agility}\label{sec:agility}
 The design above fixes one pair of algorithms per layer. If ML-KEM or ML-DSA falls to a structural attack,
@@ -193,9 +197,10 @@ $T = \texttt{"HC640 v4 signature"} \,\|\, D$ for Ed25519 and $T = D$ under that 
 \end{proof}
 
 The theorem is in the standard model and needs nothing of the hash functions, but its assumptions and
-limits matter. Assumption (ii) holds inside \HC: one key signs four kinds of data (messages, which begin
+limits matter. Assumption (ii) holds inside \HC: one key signs five kinds of data (messages, which begin
 with the version byte 11; stream headers, which begin \texttt{HC640STR}; batch closings, which begin
-\texttt{"HC640 batch close v1"}; and epoch bundles, which begin \texttt{"HC640 epoch v2"} or \texttt{v1}). No
+\texttt{"HC640 batch close v1"}; epoch bundles, which begin \texttt{"HC640 epoch v2"} or \texttt{v1}; and
+revocations, which begin \texttt{"HC640 epoch revoke v1"}). No
 string of one kind is a string of another, so no signature made for one purpose is accepted for another.
 It would fail if the component secrets were exported and used by other software. The theorem gives
 existential unforgeability only. A new block on already-signed data, differing in one $\sigma_k$, breaks the
@@ -386,13 +391,14 @@ Table~\ref{tab:assurance} separates what is proved from what is only tested or a
 Proved & Agile formats are unambiguous and a signature block needs the key's own set (Lean); signatures
   are EUF-CMA if any one scheme is (Theorem~\ref{thm:and}); the KEM combiner is IND-CCA if any one KEM is
   (\cite{ghp}, random-oracle model); every 4-round \vthree{} trail has $\ge 25$ active S-boxes (SAT). \\
-Tested only & Cascade, multi-recipient, stream and forward-secrecy properties; that the Rust matches the
+Tested only & Cascade, multi-recipient, stream and forward-secrecy properties; epoch rollback and
+  revocation checks; that the Rust matches the
   Lean model; standard primitives against published vectors; parsers by fuzzing; constant time. \\
 Assumed & \vfour{} and \vthree{} are secure beyond our analysis; independent component keys used only
   by \HC; the OS random generator; deletion of epoch secrets; users check fingerprints. \\
 Open & Third-party cryptanalysis; written proofs of the cascade, multi-recipient and stream claims;
-  epoch revocation and rollback (an older, unexpired epoch key is still accepted); replay of whole
-  messages; a proven link from the Rust to the Lean model. \\ \bottomrule
+  distributing revocations beyond hand delivery; replay of whole messages; a proven link from the Rust
+  to the Lean model. \\ \bottomrule
 \end{tabular}
 \caption{What is proved, tested, assumed and open.}\label{tab:assurance}
 \end{table}
@@ -421,8 +427,8 @@ proofs and every analysis program are in the repository \url{https://github.com/
 constants are not, and \vthree{} has seen only our analysis. Single-trail bounds don't cover clustering
 (differentials and linear hulls). Our ARX analysis is a bias test, not a search over trails. The Lean model covers only the agile formats, and
 its link to the Rust is tested, not proven. Forward secrecy
-is per epoch, epoch keys can't be revoked before they expire, and nothing protects against a compromised
-endpoint. Metadata (sizes, recipient count, epoch
+is per epoch, revocations reach only the senders they are given to, and nothing protects against a
+compromised endpoint. Metadata (sizes, recipient count, epoch
 identifiers) is visible. Agile keys can't yet share a multi-recipient message with other keys; \HC{}
 refuses rather than silently dropping algorithms. Agility survives the failure of some algorithms in a set,
 not all of them, and the $n$-KEM combiner's proof is in the random-oracle model. An agile signature is
