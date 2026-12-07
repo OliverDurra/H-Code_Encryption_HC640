@@ -158,6 +158,9 @@ def hc640v4_seal(key, nonce, aad, pt):
 def suite_seal(suite, master, nonce, aad, pt):
     k = lambda label: hmac.new(master, label, hashlib.sha256).digest()
     k_h, k_x, k_4 = k(b"HC640 v7 xhc640-poly1305"), k(b"HC640 v7 xchacha20-poly1305"), k(b"HC640 v7 hc640v4-poly1305")
+    if suite == 5:
+        c, t = xchacha20poly1305_seal(k(b"HC640 v7 xchacha20-poly1305 standalone"), nonce, aad, pt)
+        return c + t
     if suite in (2, 4):
         c, t = xchacha20poly1305_seal(k_x, nonce, aad, pt)
         pt = c + t

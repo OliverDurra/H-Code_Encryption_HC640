@@ -112,7 +112,9 @@ suite computes
 with the full header as associated data~$A$.
 With independent keys, confidentiality holds if either layer is IND-CPA, and a forgery must pass both
 tags. We test this property directly: handing the adversary either layer's key still doesn't let it forge
-past the other layer. The suite byte is authenticated, so downgrades are rejected.
+past the other layer. The suite byte is authenticated, so downgrades are rejected. For users who want
+standard algorithms only, suite~5 is XChaCha20-Poly1305 alone under its own derived key; the suites that
+use one of our ciphers alone exist for testing, and the tool warns when they are chosen.
 
 \subsection{Signatures, recipients, streams}
 Signatures cover the envelope header (which includes the KEM ciphertext), the signer fingerprint and the
@@ -358,7 +360,7 @@ bits, which is ample for one live attempt.
   known answers computed independently. Of six deliberate faults injected into the agile code, the tests
   caught four at once; one (a changed fingerprint label) led us to add a known-answer test, and one was
   equivalent to the original.
-\item \textbf{\HC's own vectors and an independent implementation.} 47 machine-readable vectors, matched by a
+\item \textbf{\HC's own vectors and an independent implementation.} 50 machine-readable vectors, matched by a
   Python implementation written from the specification alone, which includes its own ChaCha20 and Poly1305.
 \item \textbf{Fuzzing.} 12 libFuzzer targets with round-trip and tamper-rejection properties. The first minute
   found a crash on non-ASCII input and a glyph-decoder malleability bug, both fixed.

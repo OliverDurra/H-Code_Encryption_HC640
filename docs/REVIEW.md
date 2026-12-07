@@ -93,7 +93,7 @@ python3 proof/sat_bounds.py --rounds 2 3 4   # v3 active S-box proofs (needs pyc
   HC640v4-Poly1305, all suites, glyphs and fingerprints). `tests/vectors/wycheproof/` holds the standard
   primitives.
 - **Independent implementation:** `reference/python/hc640_ref.py` was written from the specs and agrees
-  with Rust on all 47 vectors. If you write your own and it disagrees, that's a spec bug: please report it.
+  with Rust on all 50 vectors. If you write your own and it disagrees, that's a spec bug: please report it.
 
 ## 6. Reporting
 

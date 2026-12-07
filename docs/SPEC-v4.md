@@ -64,3 +64,4 @@ seal(aad = "HC640", "In the beginning was the Word"):
 | 4 | `cascade-v4` (**default**) | XChaCha20-Poly1305 (k_x) inside HC640v4-Poly1305 (k_4) |
 
 The suite byte is authenticated, so a cascade-v4 message can't be relabelled as another suite (tested).
+Suite 5 (`xchacha`) uses XChaCha20-Poly1305 alone and no HC640 cipher ([FORMAT.md](FORMAT.md) §2).

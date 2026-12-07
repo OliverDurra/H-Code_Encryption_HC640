@@ -29,6 +29,11 @@ can't establish the property.
 ACVP vectors for SLH-DSA-SHAKE-256s, official FrodoKEM known-answer tests. Assumed: the RustCrypto
 and dalek crates are correct beyond those vectors (not audited by this project).
 
+**Choice of suite.** Suite 5 (`xchacha`) uses no home-grown cipher, so a user who wants standard
+algorithms only can have them (key exchange and signatures are always hybrid). Suites 1 and 3 rest on
+a home-grown cipher alone; the CLI warns when they are chosen. Tested: `xchacha_suite_is_plain_xchacha20poly1305`
+and the suite round-trip, tamper and relabelling tests, which cover all five suites.
+
 **Parsers.** Tested: 12 libFuzzer targets covering every parser of untrusted input (two bugs found
 and fixed). Not proven memory-safe beyond what safe Rust gives; no `unsafe` outside the SIMD code in `v4.rs` and `cipher.rs`.
 

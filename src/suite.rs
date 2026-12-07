@@ -4,6 +4,9 @@
 //! Suite 2 (`cascade`):     XChaCha20-Poly1305 (inner, vetted) then XHC640-Poly1305 (outer).
 //! Suite 3 (`hc640v4`):     HC640v4-Poly1305 only (HC640 v4 ARX stream cipher).
 //! Suite 4 (`cascade-v4`, default): XChaCha20-Poly1305 (inner) then HC640v4-Poly1305 (outer).
+//! Suite 5 (`xchacha`):     XChaCha20-Poly1305 only: standard algorithms, no home-grown cipher.
+//!
+//! Suites 1 and 3 rest on a home-grown cipher alone; the CLI warns when they are chosen.
 //!
 //! Cascades use independent keys:
 //!
@@ -13,6 +16,7 @@
 //!   inner = XChaCha20-Poly1305(k_x, nonce, aad, payload)          -> ct || tag_x
 //!   outer = XHC640-Poly1305 (k_h, nonce, aad, ct || tag_x)        -> ct' || tag_h
 //!   (cascade-v4: outer = HC640v4-Poly1305 under k_4 = HMAC-SHA256(master, "HC640 v7 hc640v4-poly1305"))
+//!   (xchacha:    XChaCha20-Poly1305 alone under k_s = HMAC-SHA256(master, "HC640 v7 xchacha20-poly1305 standalone"))
 //! ```
 //!
 //! Confidentiality holds if EITHER cipher is secure (independent keys). Integrity: both tags must
@@ -31,10 +35,14 @@ pub enum Suite {
     Cascade = 2,
     V4 = 3,
     CascadeV4 = 4,
+    XChaCha = 5,
 }
 
 /// The default suite for messages and streams.
 pub const DEFAULT: Suite = Suite::CascadeV4;
+
+/// Every suite, in ID order.
+pub const ALL: [Suite; 5] = [Suite::Hc640, Suite::Cascade, Suite::V4, Suite::CascadeV4, Suite::XChaCha];
 
 impl Suite {
     pub fn from_byte(b: u8) -> Result<Self, String> {
@@ -43,6 +51,7 @@ impl Suite {
             2 => Ok(Suite::Cascade),
             3 => Ok(Suite::V4),
             4 => Ok(Suite::CascadeV4),
+            5 => Ok(Suite::XChaCha),
             x => Err(format!("unknown cipher suite {x}")),
         }
     }
@@ -53,7 +62,13 @@ impl Suite {
             Suite::Cascade => "cascade: XChaCha20-Poly1305 + XHC640-Poly1305",
             Suite::V4 => "HC640v4-Poly1305",
             Suite::CascadeV4 => "cascade-v4: XChaCha20-Poly1305 + HC640v4-Poly1305",
+            Suite::XChaCha => "xchacha: XChaCha20-Poly1305 only (standard algorithms)",
         }
+    }
+
+    /// True if confidentiality and integrity rest on a home-grown cipher with no standard layer.
+    pub fn home_grown_only(self) -> bool {
+        matches!(self, Suite::Hc640 | Suite::V4)
     }
 
     fn cascaded(self) -> bool {
@@ -67,7 +82,7 @@ impl Suite {
     /// Bytes added to the payload.
     pub fn overhead(self) -> usize {
         match self {
-            Suite::Hc640 | Suite::V4 => TAG_LEN,
+            Suite::Hc640 | Suite::V4 | Suite::XChaCha => TAG_LEN,
             Suite::Cascade | Suite::CascadeV4 => 2 * TAG_LEN,
         }
     }
@@ -91,8 +106,19 @@ fn x_key(master: &[u8; 32]) -> [u8; 32] {
     derive(master, b"HC640 v7 xchacha20-poly1305")
 }
 
+fn standalone_key(master: &[u8; 32]) -> [u8; 32] {
+    derive(master, b"HC640 v7 xchacha20-poly1305 standalone")
+}
+
 /// Encrypts `payload` in place-ish; returns ciphertext with tag(s) appended.
 pub fn seal(suite: Suite, master: &[u8; 32], nonce: &[u8; NONCE_LEN], aad: &[u8], mut buf: Vec<u8>) -> Result<Vec<u8>, String> {
+    if suite == Suite::XChaCha {
+        let tag = XChaCha20Poly1305::new(&standalone_key(master).into())
+            .encrypt_inout_detached(&(*nonce).into(), aad, (&mut buf[..]).into())
+            .map_err(|_| "XChaCha20-Poly1305 encryption failed")?;
+        buf.extend_from_slice(&tag);
+        return Ok(buf);
+    }
     if suite.cascaded() {
         let x = XChaCha20Poly1305::new(&x_key(master).into());
         let tag = x
@@ -116,6 +142,12 @@ pub fn open(suite: Suite, master: &[u8; 32], nonce: &[u8; NONCE_LEN], aad: &[u8]
         return Err(FAIL.into());
     }
     let tag_h: [u8; TAG_LEN] = buf.split_off(buf.len() - TAG_LEN).try_into().unwrap();
+    if suite == Suite::XChaCha {
+        XChaCha20Poly1305::new(&standalone_key(master).into())
+            .decrypt_inout_detached(&(*nonce).into(), aad, (&mut buf[..]).into(), &tag_h.into())
+            .map_err(|_| FAIL)?;
+        return Ok(buf);
+    }
     if suite.uses_v4() {
         crate::v4::open(&v4_key(master), nonce, aad, &mut buf, &tag_h).map_err(|_| FAIL)?;
     } else {
@@ -139,7 +171,7 @@ mod tests {
 
     #[test]
     fn roundtrip_all_suites() {
-        for suite in [Suite::Hc640, Suite::Cascade, Suite::V4, Suite::CascadeV4] {
+        for suite in ALL {
             for len in [0usize, 1, 100, 5000] {
                 let pt: Vec<u8> = (0..len).map(|i| (i * 13) as u8).collect();
                 let ct = seal(suite, &M, &N, b"hdr", pt.clone()).unwrap();
@@ -153,6 +185,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The standard-only suite is exactly XChaCha20-Poly1305 under its own derived key: no HC640
+    /// cipher touches the data, and its key differs from the cascades' inner-layer key.
+    #[test]
+    fn xchacha_suite_is_plain_xchacha20poly1305() {
+        let pt = b"In the beginning was the Word".to_vec();
+        let ct = seal(Suite::XChaCha, &M, &N, b"hdr", pt.clone()).unwrap();
+        let mut want = pt.clone();
+        let tag = XChaCha20Poly1305::new(&standalone_key(&M).into())
+            .encrypt_inout_detached(&N.into(), b"hdr", (&mut want[..]).into())
+            .unwrap();
+        want.extend_from_slice(&tag);
+        assert_eq!(ct, want);
+        assert_ne!(standalone_key(&M), x_key(&M));
+        assert!(!Suite::XChaCha.home_grown_only() && Suite::Hc640.home_grown_only() && Suite::V4.home_grown_only());
+        assert!(!Suite::Cascade.home_grown_only() && !Suite::CascadeV4.home_grown_only());
     }
 
     /// Simulate a total break of HC640: the attacker can strip and re-apply the OUTER layer at will
