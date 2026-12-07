@@ -431,6 +431,17 @@ fn widen_keys<const N: usize>(rkp: &[Planes; ROUNDS + 1]) -> [[W<N>; 8]; ROUNDS 
     core::array::from_fn(|r| core::array::from_fn(|j| W(core::array::from_fn(|i| if i % 2 == 0 { rkp[r][j] as u64 } else { (rkp[r][j] >> 64) as u64 }))))
 }
 
+/// The key schedule's round constants rc_r = 0x9E37...C834 * (r + 1), as replicated planes.
+fn round_constant_planes() -> &'static [Planes; ROUNDS + 1] {
+    static RC: std::sync::OnceLock<[Planes; ROUNDS + 1]> = std::sync::OnceLock::new();
+    RC.get_or_init(|| {
+        core::array::from_fn(|r| {
+            let rc = 0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C834u128.wrapping_mul(r as u128 + 1);
+            to_planes(&[rc.to_le_bytes(); BATCH])
+        })
+    })
+}
+
 fn single_to_planes(b: &[u8; 16]) -> Planes {
     let mut blocks = [[0u8; 16]; BATCH];
     blocks[0] = *b;
@@ -444,7 +455,6 @@ fn single_from_planes(p: &Planes) -> [u8; 16] {
 }
 
 pub struct Hc640 {
-    rk: [[u8; BLOCK]; ROUNDS + 1],
     /// Round keys pre-bitsliced and replicated into all 8 lanes.
     rkp: [Planes; ROUNDS + 1],
     /// The same, for 256-bit (16-block) and 512-bit (32-block) planes.
@@ -463,7 +473,34 @@ impl Hc640 {
     ///   (A, B) <- (B ^ F(F(A ^ RC_r)), A);  rk[r] = A
     /// Replaces the v0.1 XOR-chain schedule, whose round keys only ever reached ~39%
     /// change from a 1-bit key flip (cryptanalysis, round 1).
+    ///
+    /// It runs entirely on bitsliced planes with the block replicated in all 8 lanes. Bitslicing is
+    /// a bit permutation, so XOR commutes with it, and each lane is an independent block, so the
+    /// planes after step r are exactly the replicated round key r that encryption needs. This gives
+    /// the same round keys as the byte-wise description above with 2 conversions instead of 51.
     pub fn new(key: &[u8; KEY]) -> Self {
+        let rc = round_constant_planes();
+        let mut a = to_planes(&[key[..16].try_into().unwrap(); BATCH]);
+        let mut b = to_planes(&[key[16..].try_into().unwrap(); BATCH]);
+        let mut rkp = [[0u128; 8]; ROUNDS + 1];
+        for (r, out) in rkp.iter_mut().enumerate() {
+            let mut t = a;
+            t.iter_mut().zip(&rc[r]).for_each(|(x, c)| *x ^= c);
+            round_nokey(&mut t);
+            round_nokey(&mut t);
+            t.iter_mut().zip(&b).for_each(|(x, y)| *x ^= y);
+            b = a;
+            a = t;
+            *out = a;
+        }
+        let rkp16 = widen_keys(&rkp);
+        let rkp32 = widen_keys(&rkp);
+        Hc640 { rkp, rkp16, rkp32 }
+    }
+
+    /// The byte-wise key schedule exactly as specified, for tests that pin the bitsliced one to it.
+    #[doc(hidden)]
+    pub fn round_keys_reference(key: &[u8; KEY]) -> [[u8; BLOCK]; ROUNDS + 1] {
         let mut a: [u8; BLOCK] = key[..16].try_into().unwrap();
         let mut b: [u8; BLOCK] = key[16..].try_into().unwrap();
         let mut rk = [[0u8; BLOCK]; ROUNDS + 1];
@@ -480,10 +517,7 @@ impl Hc640 {
             a = t;
             *out = a;
         }
-        let rkp: [Planes; ROUNDS + 1] = core::array::from_fn(|r| to_planes(&[rk[r]; BATCH]));
-        let rkp16 = widen_keys(&rkp);
-        let rkp32 = widen_keys(&rkp);
-        Hc640 { rk, rkp, rkp16, rkp32 }
+        rk
     }
 
     /// Encrypts 8 independent blocks at once (the fast path; CTR uses this).
@@ -552,8 +586,8 @@ impl Hc640 {
 
     /// Round keys, for cryptanalysis only.
     #[doc(hidden)]
-    pub fn round_keys(&self) -> &[[u8; BLOCK]; ROUNDS + 1] {
-        &self.rk
+    pub fn round_keys(&self) -> [[u8; BLOCK]; ROUNDS + 1] {
+        core::array::from_fn(|r| single_from_planes(&self.rkp[r]))
     }
 
     /// The round's linear layer (BytePermute then MixColumns), for cryptanalysis only.
@@ -793,6 +827,21 @@ mod tests {
     }
 
     const KAT_V3: &str = "0b767535645aa43116927b60d6d82dbf";
+
+    /// The bitsliced key schedule gives exactly the round keys of the byte-wise specification.
+    #[test]
+    fn bitsliced_key_schedule_matches_reference() {
+        let mut k = [0u8; KEY];
+        for i in 0..200u32 {
+            for (j, x) in k.iter_mut().enumerate() {
+                *x = (i.wrapping_mul(0x9E37_79B9) >> (j % 24)) as u8 ^ j as u8;
+            }
+            if i == 1 {
+                k = [0xFF; KEY];
+            }
+            assert_eq!(Hc640::new(&k).round_keys(), Hc640::round_keys_reference(&k), "key {i}");
+        }
+    }
 
     #[test]
     fn layers_invert() {
