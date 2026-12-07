@@ -451,33 +451,50 @@ replayed or relabelled into another, and costs one HMAC per message.
 
 HC640 v4 is an add-rotate-XOR stream cipher: BLAKE2b's permutation (proven identical by a test against
 the `blake2` crate) in ChaCha's keystream construction, with a hand-written AVX2 path. It runs **20
-rounds**, the same count as ChaCha20. Measured here, over three runs (this machine varies by ±20%):
+rounds**, the same count as ChaCha20. Ranges over three runs on a 2.1 GHz Intel Xeon VM (4 cores,
+AVX2 and AVX-512), revision 6a58aa5. The unprocessed output, with the machine, toolchain and revision,
+is in [bench/raw/](bench/raw/); `bench/run.sh` reproduces it on your machine.
 
 | Message | HC640v4-Poly1305 | XChaCha20-Poly1305 | v4 / XChaCha |
 |---|---|---|---|
-| 64 B | 34 MB/s | 33 MB/s | 1.04× |
-| 1 KiB | 412 MB/s | 378 MB/s | 1.09× |
-| 64 KiB | 1,216–1,729 MB/s | 1,102–1,310 MB/s | 1.08–1.32× |
-| 16 MiB | 813–999 MB/s | 848–891 MB/s | 0.93–1.12× |
-| raw keystream | 1,180–1,738 MB/s | 1,610–1,777 MB/s | 0.73–0.98× |
+| 64 B | 41 MB/s | 38 MB/s | 1.06–1.07× |
+| 1 KiB | 513–518 MB/s | 436–440 MB/s | 1.17–1.19× |
+| 64 KiB | 1,667–1,675 MB/s | 1,268–1,277 MB/s | 1.31–1.32× |
+| 16 MiB | 1,177–1,331 MB/s | 995–1,070 MB/s | 1.18–1.27× |
+| raw keystream, 16 MiB | 1,726–1,847 MB/s | 1,797–1,809 MB/s | 0.95–1.02× |
+
+Earlier runs on the same kind of VM gave 0.93–1.32× for the AEAD, so treat differences under about 20%
+as noise.
 
 In short, on par with XChaCha20. It processes 128 bytes per 20 rounds of 64-bit ARX, where ChaCha20
 processes 64 bytes per 20 rounds of 32-bit ARX. (With 16 rounds, v4 measured 1.05–1.47× XChaCha20; the
 extra 4 rounds buy ChaCha20's margin.) The default `cascade-v4` runs XChaCha20 **and** v4, so it's slower than either
-alone: about 310 MB/s for a 256 MiB stream through the CLI, against 67 MB/s with the v3 cascade.
+alone. Each suite as messages use it (key derivation, every layer, one buffer copy), and a 256 MiB
+binary stream through the CLI (encrypt / decrypt):
+
+| Suite | 64 KiB message | 16 MiB message | 256 MiB stream, CLI |
+|---|---|---|---|
+| `xchacha` (standard only) | 1,132–1,219 MB/s | 535–629 MB/s | 386–415 / 433–466 MB/s |
+| `cascade-v4` (default) | 612–697 MB/s | 371–434 MB/s | 294–296 / 327–348 MB/s |
+| `hc640v4` (v4 alone, testing) | 1,512–1,609 MB/s | 607–703 MB/s | 386–431 / 493–533 MB/s |
+| `cascade` (v3) | 91–95 MB/s | 87–91 MB/s | 74–79 / 77–83 MB/s |
+| `hc640` (v3 alone, testing) | 99–103 MB/s | 93–97 MB/s | 84–87 / 86–89 MB/s |
+
+The default costs about 25–30% of the standard-only suite's speed for whole files.
 
 ## XHC640-Poly1305 (v3 block cipher) vs XChaCha20-Poly1305
 
-Measured on this machine (`cargo run --release --example bench`):
+Same machine and runs ([bench/raw/](bench/raw/)):
 
 | Message | XHC640-Poly1305 | XChaCha20-Poly1305 | Gap |
 |---|---|---|---|
-| 64 B | 2.9 MB/s | 38 MB/s | 13× |
-| 1 KiB | 35 MB/s | 446 MB/s | 13× |
-| 64 KiB | 90 MB/s | 1,274 MB/s | 14× |
-| 16 MiB | 68 MB/s | 1,041 MB/s | 15× |
+| 64 B | 2.2–2.3 MB/s | 38 MB/s | 16–17× |
+| 1 KiB | 30 MB/s | 370–443 MB/s | 12–15× |
+| 64 KiB | 73–106 MB/s | 885–1,275 MB/s | 12× |
+| 16 MiB | 100–104 MB/s | 1,078–1,128 MB/s | 10–11× |
 
-Cipher v3 with AVX2. The raw block cipher runs at 110 MB/s with AVX2 and 65 MB/s portable. v2 was
+Cipher v3 with AVX2. The raw block cipher runs at about 130 MB/s with AVX2 or AVX-512 and 73–77 MB/s
+portable. v2 was
 15.6 MB/s at 64 KiB, 82× slower than XChaCha20. Small messages are dominated by the two key schedules
 each message needs.
 
@@ -487,7 +504,7 @@ each message needs.
 | Random nonces safe | yes | yes |
 | Constant-time in software | yes (bitsliced) | yes (add-rotate-XOR) |
 | Quantum resistance (Grover) | ~128-bit | ~128-bit |
-| Speed | **13–15× slower** (v3 + AVX2) | baseline |
+| Speed | **10–17× slower** (v3 + AVX2) | baseline |
 | Public cryptanalysis | 3 rounds in our own tests (of 16) | 7 rounds of 20 in the best published attacks, after 15+ years |
 | Standards | none | IETF draft, RFC 8439 base, used by WireGuard, TLS, age |
 
