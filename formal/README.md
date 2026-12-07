@@ -37,8 +37,9 @@ Each line names the Rust it models.
 - **Cryptographic security.** The component verifiers are abstract functions, and the hashes are
   not modelled. `combiner_input_inj` is the encoding condition the Giacon–Heuer–Poettering proof
   needs; the reduction itself (secure if any one KEM is, in the random-oracle model) is theirs, not
-  checked here. Likewise "a forgery needs every scheme broken" follows from `verify_sound` only
-  together with each scheme's own unforgeability.
+  checked here. Likewise, signatures being unforgeable while any one scheme is follows from `verify_sound`
+  only together with the AND-combiner theorem in the paper (EUF-CMA, standard model, with its own
+  assumptions; see [docs/ASSURANCE.md](../docs/ASSURANCE.md)).
 - **That the Rust *is* this model.** The Lean definitions are written by hand to mirror the Rust,
   step by step. The link is the differential test, not a proof. `difftest` re-parses about 11,000
   inputs: valid tails and blocks from real keys, their mutations, random bytes, and every subset of

@@ -9,9 +9,12 @@
 //! Adding an algorithm: give it the next ID, its sizes and its encapsulate/decapsulate here, a
 //! known-answer test against official vectors in tests/kat.rs, and nothing else changes.
 //!
-//! ID 4 is reserved for HQC-256 (FIPS 207). NIST has not published FIPS 207 even as a draft, and
-//! the reference implementation changed incompatibly in October 2026 (v5.0 -> v5.1), so no HQC
-//! is written into files until the standard is final and an implementation passes its vectors.
+//! ID 4 is reserved for exactly one algorithm: HQC-256 (category 5) with the parameters and encodings
+//! of the FINAL FIPS 207. No earlier HQC (round-4 v5.0/v5.1, or a FIPS 207 draft) may use ID 4; it
+//! would need a new ID. NIST has not published FIPS 207 even as a draft, and the reference
+//! implementation changed incompatibly in October 2026 (v5.0 -> v5.1), so no HQC is written into files
+//! until the standard is final and an implementation passes its vectors (docs/FORMAT.md §3.2.1).
+//! IDs are never reused or reassigned.
 
 use std::fmt;
 
