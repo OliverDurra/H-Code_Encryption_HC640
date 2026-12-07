@@ -484,19 +484,22 @@ The default costs about 25–30% of the standard-only suite's speed for whole fi
 
 ## XHC640-Poly1305 (v3 block cipher) vs XChaCha20-Poly1305
 
-Same machine and runs ([bench/raw/](bench/raw/)):
+Same machine, revision 6502bfa ([bench/raw/](bench/raw/)):
 
 | Message | XHC640-Poly1305 | XChaCha20-Poly1305 | Gap |
 |---|---|---|---|
-| 64 B | 2.2–2.3 MB/s | 38 MB/s | 16–17× |
-| 1 KiB | 30 MB/s | 370–443 MB/s | 12–15× |
-| 64 KiB | 73–106 MB/s | 885–1,275 MB/s | 12× |
-| 16 MiB | 100–104 MB/s | 1,078–1,128 MB/s | 10–11× |
+| 64 B | 4.2–4.3 MB/s | 38 MB/s | 9× |
+| 1 KiB | 41–42 MB/s | 425–440 MB/s | 10× |
+| 64 KiB | 103–107 MB/s | 1,251–1,279 MB/s | 12× |
+| 16 MiB | 101–103 MB/s | 1,094–1,106 MB/s | 11× |
 
-Cipher v3 with AVX2. The raw block cipher runs at about 130 MB/s with AVX2 or AVX-512 and 73–77 MB/s
-portable. v2 was
-15.6 MB/s at 64 KiB, 82× slower than XChaCha20. Small messages are dominated by the two key schedules
-each message needs.
+Cipher v3 with AVX2. The raw block cipher runs at about 115–130 MB/s with AVX2 or AVX-512 and 71–79 MB/s
+portable. Small messages pay for a per-message key schedule (the subkey) on top of the data. Revision
+6502bfa runs that schedule on bitsliced planes throughout and merges the subkey, one-time-key and first
+keystream blocks into two cipher calls, which made 64-byte messages 1.9× and 1 KiB messages 1.4× faster
+than revision 6a58aa5 with byte-identical output. Through a cipher suite, a message also pays for
+the outer key's schedule, since the suite key is derived per message. (v2 was 15.6 MB/s at 64 KiB, 82×
+slower than XChaCha20.)
 
 | | XHC640-Poly1305 | XChaCha20-Poly1305 |
 |---|---|---|
@@ -504,7 +507,7 @@ each message needs.
 | Random nonces safe | yes | yes |
 | Constant-time in software | yes (bitsliced) | yes (add-rotate-XOR) |
 | Quantum resistance (Grover) | ~128-bit | ~128-bit |
-| Speed | **10–17× slower** (v3 + AVX2) | baseline |
+| Speed | **9–12× slower** (v3 + AVX2) | baseline |
 | Public cryptanalysis | 3 rounds in our own tests (of 16) | 7 rounds of 20 in the best published attacks, after 15+ years |
 | Standards | none | IETF draft, RFC 8439 base, used by WireGuard, TLS, age |
 
