@@ -46,7 +46,8 @@ These are the claims we'd like falsified. Each is a claim about the design; [ASS
   *Not claimed:* without `--sign`, recipients can forge for each other (documented and tested).
 - **C9 (streams):** reordering, truncation, extension and splicing are detected.
 - **C10 (forward secrecy):** once an epoch's secret is deleted, messages to that epoch stay confidential
-  even if the identity key and passphrase are later compromised.
+  even if the identity key and passphrase are later compromised. A sender refuses an epoch older than
+  one it has already used for that identity, and any epoch covered by a revocation it has imported.
 - **C11 (pairing):** answering a live challenge needs the pairing secret. The duress answer and the
   normal answer can't be told apart from the responder's side (output and timing).
 - **C12 (crypto agility):** for an agile key, the key-exchange secret is secure if **any one** KEM in its

@@ -35,6 +35,12 @@ USAGE:
 FORWARD SECRECY (short-lived epoch keys, like Signal's signed prekeys):
   hc640 epoch new --identity YOU.sec [--days 7] > YOU.epoch   publish this; senders use --to YOU.epoch
   hc640 epoch list YOU.pub | hc640 epoch prune YOU.pub [--keep-days 7]
+  hc640 epoch revoke --identity YOU.sec YOU.epoch > revoke.txt   withdraw one epoch key
+  hc640 epoch revoke --identity YOU.sec --older > revoke.txt     withdraw every epoch key made before now
+  hc640 epoch revoke --identity YOU.sec --whole-identity > revoke.txt   YOU.sec itself is compromised
+        Send revoke.txt to the people who write to you. They run:
+  hc640 epoch import-revocation revoke.txt
+        Senders also refuse an epoch key OLDER than one they've already used for you (rollback).
         Epoch secrets are deleted --keep-days after they expire (also automatically on decrypt and
         epoch new). After that, messages sent to that epoch can't be read by anyone, even with YOU.sec.
 
@@ -216,9 +222,16 @@ fn warn_if_home_grown(suite: Suite) {
     }
 }
 
+/// Where a sender keeps epochs it has used and revocations it has imported.
+fn epoch_state() -> Option<epoch::SenderState> {
+    trust::default_store().map(|s| epoch::SenderState::at(s.with_file_name("epoch-state")))
+}
+
 /// " [verified in person]" or a warning, for a fingerprint.
 fn trust_note(fp: &[u8; 32]) -> &'static str {
-    if trust::default_store().is_some_and(|s| trust::is_compromised(&s, fp)) {
+    if epoch_state().is_some_and(|s| s.identity_revoked(fp)) {
+        " [REVOKED by its owner: this key may be in someone else's hands]"
+    } else if trust::default_store().is_some_and(|s| trust::is_compromised(&s, fp)) {
         " [COMPROMISED: a duress signal was received for this key]"
     } else if trust::default_store().is_some_and(|s| trust::is_trusted(&s, fp)) {
         " [verified in person]"
@@ -371,6 +384,8 @@ fn main() {
     // Needed before key files are loaded, so read it first.
     let pass_file: Option<String> = args.windows(2).find(|w| w[0] == "--key-passphrase-file").map(|w| w[1].clone());
     let mut unprotected = false;
+    let mut revoke_older = false;
+    let mut revoke_identity = false;
     let mut kems: Option<Vec<hc640::kem::KemId>> = None;
     let mut sigs: Option<Vec<hc640::sig::SigId>> = None;
     let mut long = false;
@@ -405,9 +420,18 @@ fn main() {
                 let text = read_file(&p);
                 if epoch::is_bundle(&text) {
                     let b = epoch::verify(&text, pairing::now()).unwrap_or_else(|e| die(&format!("{p}: {e}")));
+                    match epoch_state() {
+                        Some(st) => st.accept(&b).unwrap_or_else(|e| die(&format!("{p}: {e}"))),
+                        None => eprintln!("hc640: warning: no HC640 home directory, so revocation and rollback checks are skipped"),
+                    }
                     recipients.push((p.clone(), b.identity.fingerprint(), b.key.clone(), Some(b)));
                 } else {
                     let k = pq::PublicKey::from_text(&text).unwrap_or_else(|e| die(&format!("{p}: {e}")));
+                    if let (Some(st), Some(fp)) = (epoch_state(), k.fingerprint()) {
+                        if st.identity_revoked(&fp) {
+                            die(&format!("{p}: this key was REVOKED by its owner: do not use it"));
+                        }
+                    }
                     recipients.push((p.clone(), k.fingerprint(), k, None));
                 }
                 None
@@ -435,6 +459,14 @@ fn main() {
             }
             "--key-passphrase-file" => {
                 val();
+                None
+            }
+            "--older" => {
+                revoke_older = true;
+                None
+            }
+            "--whole-identity" => {
+                revoke_identity = true;
                 None
             }
             "--unprotected" => {
@@ -810,7 +842,44 @@ fn main() {
                         writeln!(out, "{}  {}", id[..8].iter().map(|b| format!("{b:02x}")).collect::<String>(), expiry_note(until)).unwrap();
                     }
                 }
-                _ => die("usage: hc640 epoch new|list|prune ..."),
+                "revoke" => {
+                    let idp = id_path.unwrap_or_else(|| die("usage: hc640 epoch revoke --identity YOU.sec (YOU.epoch | --older | --whole-identity)"));
+                    let sk = load_secret(&idp, &pass_file);
+                    let what = match (pos.get(1), revoke_older, revoke_identity) {
+                        (Some(path), false, false) => {
+                            let b = epoch::verify_signature(&read_file(path)).unwrap_or_else(|e| die(&format!("{path}: {e}")));
+                            if b.identity.fingerprint() != sk.public().fingerprint() {
+                                die(&format!("{path} is not one of your epoch keys"));
+                            }
+                            epoch::Revoke::Epoch(b.epoch_id)
+                        }
+                        (None, true, false) => epoch::Revoke::Before,
+                        (None, false, true) => epoch::Revoke::Identity,
+                        _ => die("give exactly one of: an epoch file, --older, --whole-identity"),
+                    };
+                    let text = epoch::revoke(&sk, what, pairing::now()).unwrap_or_else(|e| die(&e));
+                    out.write_all(text.as_bytes()).unwrap();
+                    eprintln!("Send this to everyone who writes to you; they run `hc640 epoch import-revocation` on it.");
+                    match what {
+                        epoch::Revoke::Before => eprintln!("Then make a new epoch key (hc640 epoch new) and publish it."),
+                        epoch::Revoke::Identity => eprintln!("Then make a new identity (hc640 pq-keygen) and have people verify it again."),
+                        epoch::Revoke::Epoch(_) => {}
+                    }
+                }
+                "import-revocation" => {
+                    let path = pos.get(1).cloned().unwrap_or_else(|| die("usage: hc640 epoch import-revocation revoke.txt"));
+                    let r = epoch::verify_revocation(&read_file(&path)).unwrap_or_else(|e| die(&format!("{path}: {e}")));
+                    let st = epoch_state().unwrap_or_else(|| die("set HOME or HC640_HOME to keep revocations"));
+                    let fp = r.fingerprint();
+                    st.import(&r).unwrap_or_else(|e| die(&e));
+                    let what = match r.what {
+                        epoch::Revoke::Epoch(id) => format!("epoch key {}", id[..8].iter().map(|b| format!("{b:02x}")).collect::<String>()),
+                        epoch::Revoke::Before => format!("every epoch key made before Unix time {}", r.issued),
+                        epoch::Revoke::Identity => "the whole identity, and every epoch key".into(),
+                    };
+                    eprintln!("revoked: {what} of {}{}", pq::fingerprint_glyphs(&fp), trust_note(&fp));
+                }
+                _ => die("usage: hc640 epoch new|list|prune|revoke|import-revocation ..."),
             }
         }
         "phrase" => {
