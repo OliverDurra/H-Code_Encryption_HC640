@@ -12,6 +12,7 @@
 //!   suite = 2  cascade: XChaCha20-Poly1305 then XHC640-Poly1305    (2 x 16-byte tags)
 //!   suite = 3  HC640v4-Poly1305                                    (16-byte tag)
 //!   suite = 4  cascade-v4: XChaCha20-Poly1305 then HC640v4-Poly1305 (2 x 16-byte tags, default)
+//!   suite = 5  xchacha: XChaCha20-Poly1305 only (standard algorithms, 16-byte tag)
 //!
 //! Plaintext inside the ciphertext:
 //!   0x00 || message                                (unsigned)
@@ -693,13 +694,13 @@ mod tests {
     #[test]
     fn both_suites_through_full_format() {
         let key = [6u8; 32];
-        for suite in [Suite::Hc640, Suite::Cascade, Suite::V4, Suite::CascadeV4] {
+        for suite in suite::ALL {
             let syms = seal_with(suite, Secret::Key(&key), &N, &S, FAST, b"Hallelujah", None).unwrap();
             assert_eq!(open(Secret::Key(&key), &syms).unwrap(), b"Hallelujah");
         }
         // Downgrade attempts: relabel the default cascade-v4 message as any other suite -> rejected
         // (the suite byte is in the AAD).
-        for other in [Suite::Hc640, Suite::Cascade, Suite::V4] {
+        for other in [Suite::Hc640, Suite::Cascade, Suite::V4, Suite::XChaCha] {
             let mut raw = glyph::symbols_to_bytes(&seal_key(&key, b"x")).unwrap();
             raw[2 + NONCE] = other as u8;
             assert!(open(Secret::Key(&key), &glyph::bytes_to_symbols(&raw)).is_err());

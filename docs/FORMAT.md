@@ -26,6 +26,7 @@ Input: a 32-byte `master` key, a 24-byte `nonce`, associated data `A`, and plain
 k_h = HMAC(master, "HC640 v7 xhc640-poly1305")
 k_x = HMAC(master, "HC640 v7 xchacha20-poly1305")
 k_4 = HMAC(master, "HC640 v7 hc640v4-poly1305")
+k_s = HMAC(master, "HC640 v7 xchacha20-poly1305 standalone")
 
 suite 1 (hc640):       out = XHC640-Poly1305(k_h, nonce, A, P)                          = C || T
 suite 2 (cascade):     M = XChaCha20-Poly1305(k_x, nonce, A, P)                         = C1 || T1
@@ -33,9 +34,13 @@ suite 2 (cascade):     M = XChaCha20-Poly1305(k_x, nonce, A, P)                 
 suite 3 (hc640v4):     out = HC640v4-Poly1305(k_4, nonce, A, P)
 suite 4 (cascade-v4):  M = XChaCha20-Poly1305(k_x, nonce, A, P)
                        out = HC640v4-Poly1305(k_4, nonce, A, M)                          (default)
+suite 5 (xchacha):     out = XChaCha20-Poly1305(k_s, nonce, A, P)                       (standard only)
 ```
 
-Opening checks the outer tag, then the inner tag, each before that layer decrypts.
+Opening checks the outer tag, then the inner tag, each before that layer decrypts. Suite 5 uses no
+home-grown cipher; its key label differs from the cascades' inner key, so a cascade's inner layer is
+never a valid suite-5 message under the same master key. Suites 1 and 3 rest on a home-grown cipher
+alone, and the CLI warns when they are chosen.
 
 ## 3. Message (format version 11)
 

@@ -48,7 +48,7 @@ PAIRING (hotel key cards: a fresh spoken challenge every time, with a duress ans
         duress answer. Both look identical; only the challenger's screen shows the difference.
   --duress-passphrase-file PATH   set the duress passphrase from a file (pair create/accept)
   hc640 encrypt <SECRET> [--sign YOU.sec] [--style text|ascii|html]
-                                        [--suite cascade-v4|hc640v4|cascade|hc640]   stdin -> stdout
+                                        [--suite cascade-v4|xchacha|cascade|hc640v4|hc640]   stdin -> stdout
   hc640 decrypt <SECRET> [--from THEM.pub] [--out FILE]         stdin -> stdout (or FILE)
 
 BATCHES (many small messages, one key setup and one signature; one message per input line):
@@ -74,9 +74,10 @@ LARGE FILES:
 
 CIPHER SUITE (encrypt; decrypt reads it from the message):
   --suite cascade-v4      XChaCha20-Poly1305 + HC640v4-Poly1305, independent keys (default)
-  --suite hc640v4         HC640v4-Poly1305 only (ARX stream cipher)
+  --suite xchacha         XChaCha20-Poly1305 only: standard algorithms, no home-grown cipher
   --suite cascade         XChaCha20-Poly1305 + XHC640-Poly1305 (HC640 v3 block cipher)
-  --suite hc640           XHC640-Poly1305 only
+  --suite hc640v4         HC640v4-Poly1305 only (home-grown cipher alone; warns; for testing)
+  --suite hc640           XHC640-Poly1305 only (home-grown cipher alone; warns; for testing)
 
 KEY-FILE PASSPHRASE (for protected .sec files; otherwise you are prompted):
   --key-passphrase-file PATH   read it from a file (first line), for scripts
@@ -467,8 +468,16 @@ fn main() {
                     "hc640v4" => Suite::V4,
                     "cascade" => Suite::Cascade,
                     "hc640" => Suite::Hc640,
-                    s => die(&format!("unknown suite {s} (cascade-v4, hc640v4, cascade or hc640)")),
+                    "xchacha" => Suite::XChaCha,
+                    s => die(&format!("unknown suite {s} (cascade-v4, xchacha, hc640v4, cascade or hc640)")),
                 };
+                if suite.home_grown_only() {
+                    eprintln!(
+                        "WARNING: suite {} uses a home-grown cipher ALONE. It has had no independent review, and no \
+                         standard cipher backs it up. Use the default (cascade-v4) or --suite xchacha for real data.",
+                        suite.name()
+                    );
+                }
                 None
             }
             "--style" => {

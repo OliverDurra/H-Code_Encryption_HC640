@@ -3,7 +3,7 @@
 //! reference/python/hc640_ref.py re-derives them from the specs alone.
 //! Run: cargo run --release --example gen_vectors
 use hc640::cipher::Hc640;
-use hc640::suite::{self, Suite};
+use hc640::suite;
 use hc640::{aead, glyph, v4, words};
 use serde_json::{json, Value};
 
@@ -75,7 +75,7 @@ fn main() {
 
     // Cipher suites (the layer inside HC640 messages and streams)
     let mut tests = vec![];
-    for s in [Suite::Hc640, Suite::Cascade, Suite::V4, Suite::CascadeV4] {
+    for s in suite::ALL {
         for len in [0usize, 33, 200] {
             let master = pattern(32, s as u8);
             let nonce = pattern(24, 40 + s as u8);
@@ -85,7 +85,7 @@ fn main() {
             tests.push(json!({"suite": s as u8, "name": s.name(), "master": hex(&master), "nonce": hex(&nonce), "aad": hex(&aad), "pt": hex(&pt), "out": hex(&out)}));
         }
     }
-    write("suites", json!({"algorithm": "HC640 cipher suites 1-4 (key derivation + AEAD layering)", "spec": "docs/FORMAT.md, docs/SPEC.md, docs/SPEC-v4.md", "tests": tests}));
+    write("suites", json!({"algorithm": "HC640 cipher suites 1-5 (key derivation + AEAD layering)", "spec": "docs/FORMAT.md, docs/SPEC.md, docs/SPEC-v4.md", "tests": tests}));
 
     // Glyph encoding and spoken fingerprints
     let mut tests = vec![];

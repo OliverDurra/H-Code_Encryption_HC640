@@ -62,7 +62,7 @@ and it uses XChaCha20 inside.
   after 4 of the 16 rounds ([docs/CRYPTANALYSIS.md](docs/CRYPTANALYSIS.md), [proof/](proof/)).
 - **Test vectors:** 2,381 Wycheproof cases plus RFC/FIPS vectors for every standard primitive.
 - **Fuzzing:** 12 libFuzzer targets over every parser of untrusted input; found and fixed two bugs.
-- **Independent implementation:** a Python version written from the specs matches Rust on all 47 HC640 vectors.
+- **Independent implementation:** a Python version written from the specs matches Rust on all 50 HC640 vectors.
 - **Dependencies:** `cargo audit` reports no known vulnerabilities in any of the 80 crates.
 - **Constant-time:** HC640's cipher has no lookup tables, checked with a timing-leak test.
 - **Not done yet:** independent audit. HC640 v3 with AVX2 is about 6× faster than v2 but still ~14× slower than ChaCha20.
@@ -109,7 +109,7 @@ A one-page summary is in [docs/OVERVIEW.md](docs/OVERVIEW.md). The sections belo
 | Key schedule | 256-bit Feistel; round function = 2 key-less HC640 rounds + constant |
 | AEAD (v4, default) | **HC640v4-Poly1305**: ARX stream cipher (BLAKE2b's permutation in ChaCha's keystream construction, **20 rounds**, 1024-bit state, native 192-bit nonce) + Poly1305. Spec: [docs/SPEC-v4.md](docs/SPEC-v4.md) |
 | AEAD (v3) | **XHC640-Poly1305**: the v3 block cipher in the XChaCha20-Poly1305 construction. Spec: [docs/SPEC.md](docs/SPEC.md) |
-| Suites | `cascade-v4` (default): XChaCha20-Poly1305 then HC640v4-Poly1305. `hc640v4`: v4 alone. `cascade`: XChaCha20 then XHC640 (v3). `hc640`: v3 alone. Cascade keys come from HMAC-SHA256(master, label) and both tags must verify. The suite byte is authenticated, so it can't be downgraded. (Key files, pairing records and epoch secrets stay on the v3 cascade.) |
+| Suites | `cascade-v4` (default): XChaCha20-Poly1305 then HC640v4-Poly1305. `hc640v4`: v4 alone. `cascade`: XChaCha20 then XHC640 (v3). `hc640`: v3 alone. `xchacha`: XChaCha20-Poly1305 alone, for users who want standard algorithms only. The CLI warns when `hc640` or `hc640v4` (a home-grown cipher alone) is chosen. Cascade keys come from HMAC-SHA256(master, label) and both tags must verify. The suite byte is authenticated, so it can't be downgraded. (Key files, pairing records and epoch secrets stay on the v3 cascade.) |
 | Password keys | Argon2id, 64 MiB, 3 passes, random 16-byte salt; params stored in the message |
 | Key files | `.sec` protected by passphrase: Argon2id + cascade AEAD, params/salt/nonce authenticated, weak params refused (< 19 MiB or < 2 passes); secrets wiped from memory on drop (best effort) |
 | Public keys | Hybrid ML-KEM-1024 (FIPS 203) + X25519, secrets combined with HMAC-SHA256 |
