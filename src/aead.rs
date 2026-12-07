@@ -31,17 +31,23 @@ const INNER_NONCE: usize = NONCE_LEN - SUBKEY_NONCE; // 9
 const MAX_BLOCKS: u64 = 1 << 56;
 
 /// HHC640: derive a per-nonce 256-bit subkey from the first 15 nonce bytes.
+/// Both halves go through one 8-block call.
 fn subkey(c: &Hc640, nonce: &[u8; NONCE_LEN]) -> [u8; KEY_LEN] {
-    let mut out = [0u8; KEY_LEN];
-    for (i, half) in out.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
-        let mut b = [0u8; BLOCK];
+    let mut blocks = [[0u8; BLOCK]; BATCH];
+    for (i, b) in blocks[..2].iter_mut().enumerate() {
         b[..SUBKEY_NONCE].copy_from_slice(&nonce[..SUBKEY_NONCE]);
         b[BLOCK - 1] = i as u8 + 1;
-        c.encrypt_block(&mut b);
-        half.copy_from_slice(&b);
     }
+    c.encrypt_blocks(&mut blocks);
+    let mut out = [0u8; KEY_LEN];
+    out[..BLOCK].copy_from_slice(&blocks[0]);
+    out[BLOCK..].copy_from_slice(&blocks[1]);
     out
 }
+
+/// Bytes of message keystream computed in the same 8-block call as the one-time Poly1305 key
+/// (blocks 2..8). Messages up to this size cost one block-cipher call after the key schedule.
+const HEAD: usize = (BATCH - 2) * BLOCK;
 
 fn counter_block(inner: &[u8; INNER_NONCE], i: u64) -> [u8; BLOCK] {
     let mut b = [0u8; BLOCK];
@@ -86,17 +92,37 @@ fn ctr(c: &Hc640, inner: &[u8; INNER_NONCE], start: u64, data: &mut [u8]) {
     }
 }
 
-/// Per-message state: inner cipher (under the subkey), inner nonce, one-time Poly1305 key.
-fn setup(outer: &Hc640, nonce: &[u8; NONCE_LEN], len: usize) -> Result<(Hc640, [u8; INNER_NONCE], [u8; 32]), String> {
+/// Per-message state: inner cipher (under the subkey), inner nonce, one-time Poly1305 key, and
+/// the keystream for the message's first `HEAD` bytes (counter blocks 2..8), all from one call.
+struct Setup {
+    cipher: Hc640,
+    inner: [u8; INNER_NONCE],
+    otk: [u8; 32],
+    head: [u8; HEAD],
+}
+
+fn setup(outer: &Hc640, nonce: &[u8; NONCE_LEN], len: usize) -> Result<Setup, String> {
     let blocks = (len as u64).div_ceil(BLOCK as u64) + 2;
     if blocks > MAX_BLOCKS {
         return Err("message too long for XHC640-Poly1305".into());
     }
     let cipher = Hc640::new(&subkey(outer, nonce));
     let inner: [u8; INNER_NONCE] = nonce[SUBKEY_NONCE..].try_into().unwrap();
-    let mut otk = [0u8; 32];
-    ctr(&cipher, &inner, 0, &mut otk);
-    Ok((cipher, inner, otk))
+    let mut ks: [[u8; BLOCK]; BATCH] = core::array::from_fn(|j| counter_block(&inner, j as u64));
+    cipher.encrypt_blocks(&mut ks);
+    let flat = ks.as_flattened();
+    Ok(Setup { otk: flat[..32].try_into().unwrap(), head: flat[32..].try_into().unwrap(), cipher, inner })
+}
+
+impl Setup {
+    /// XORs the keystream from counter block 2 onward into `buf`.
+    fn apply(&self, buf: &mut [u8]) {
+        let n = buf.len().min(HEAD);
+        buf[..n].iter_mut().zip(&self.head).for_each(|(d, k)| *d ^= k);
+        if buf.len() > HEAD {
+            ctr(&self.cipher, &self.inner, BATCH as u64, &mut buf[HEAD..]);
+        }
+    }
 }
 
 /// Poly1305 over AAD || pad16 || CT || pad16 || le64(len AAD) || le64(len CT), ready to finalize.
@@ -124,17 +150,17 @@ impl XHc640Poly1305 {
 
     /// Encrypts `buf` in place and returns the 16-byte tag.
     pub fn seal(&self, nonce: &[u8; NONCE_LEN], aad: &[u8], buf: &mut [u8]) -> Result<[u8; TAG_LEN], String> {
-        let (cipher, inner, otk) = setup(&self.outer, nonce, buf.len())?;
-        ctr(&cipher, &inner, 2, buf);
-        Ok(mac(&otk, aad, buf).finalize().into())
+        let st = setup(&self.outer, nonce, buf.len())?;
+        st.apply(buf);
+        Ok(mac(&st.otk, aad, buf).finalize().into())
     }
 
     /// Verifies the tag (constant time) and only then decrypts `buf` in place.
     /// On failure `buf` is left unchanged.
     pub fn open(&self, nonce: &[u8; NONCE_LEN], aad: &[u8], buf: &mut [u8], tag: &[u8; TAG_LEN]) -> Result<(), String> {
-        let (cipher, inner, otk) = setup(&self.outer, nonce, buf.len())?;
-        mac(&otk, aad, buf).verify(&(*tag).into()).map_err(|_| "authentication failed".to_string())?;
-        ctr(&cipher, &inner, 2, buf);
+        let st = setup(&self.outer, nonce, buf.len())?;
+        mac(&st.otk, aad, buf).verify(&(*tag).into()).map_err(|_| "authentication failed".to_string())?;
+        st.apply(buf);
         Ok(())
     }
 }
@@ -236,42 +262,48 @@ mod tests {
         let key: [u8; 32] = core::array::from_fn(|i| (i * 3) as u8);
         let nonce: [u8; 24] = core::array::from_fn(|i| (200 - i) as u8);
         let aad = b"associated data, 37 bytes long......";
-        let pt: Vec<u8> = (0..300).map(|i| (i % 251) as u8).collect();
+        // Lengths around every boundary the implementation has: the keystream computed with the
+        // one-time key (96 bytes), the 8-, 16- and 32-block batches, and long messages.
+        for len in [0usize, 1, 15, 16, 17, 95, 96, 97, 127, 128, 129, 223, 224, 225, 300, 352, 353, 609, 4097] {
+            let pt: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
 
-        // 1. subkey
-        let outer = Hc640::new(&key);
-        let mut sk = [0u8; 32];
-        for i in 0..2 {
-            let mut b = [0u8; 16];
-            b[..15].copy_from_slice(&nonce[..15]);
-            b[15] = i as u8 + 1;
-            outer.encrypt_block(&mut b);
-            sk[16 * i..16 * i + 16].copy_from_slice(&b);
+            // 1. subkey
+            let outer = Hc640::new(&key);
+            let mut sk = [0u8; 32];
+            for i in 0..2 {
+                let mut b = [0u8; 16];
+                b[..15].copy_from_slice(&nonce[..15]);
+                b[15] = i as u8 + 1;
+                outer.encrypt_block(&mut b);
+                sk[16 * i..16 * i + 16].copy_from_slice(&b);
+            }
+            let inner = Hc640::new(&sk);
+            let block = |i: u64| {
+                let mut b = [0u8; 16];
+                b[..9].copy_from_slice(&nonce[15..]);
+                b[9..].copy_from_slice(&i.to_be_bytes()[1..]);
+                inner.encrypt_block(&mut b);
+                b
+            };
+            // 3. one-time key, 4. ciphertext
+            let otk: Vec<u8> = [block(0), block(1)].concat();
+            let ks: Vec<u8> = (2..2 + pt.len().div_ceil(16) as u64).flat_map(block).collect();
+            let ct: Vec<u8> = pt.iter().zip(&ks).map(|(p, k)| p ^ k).collect();
+            // 5. tag over the padded transcript
+            let mut t = aad.to_vec();
+            t.resize(t.len().div_ceil(16) * 16, 0);
+            t.extend_from_slice(&ct);
+            t.resize(t.len().div_ceil(16) * 16, 0);
+            t.extend_from_slice(&(aad.len() as u64).to_le_bytes());
+            t.extend_from_slice(&(ct.len() as u64).to_le_bytes());
+            let otk: [u8; 32] = otk.try_into().unwrap();
+            let tag: [u8; 16] = Poly1305::new(&otk.into()).compute_unpadded(&t).into();
+
+            let mut buf = pt.clone();
+            assert_eq!(seal(&key, &nonce, aad, &mut buf).unwrap(), tag, "len {len}");
+            assert_eq!(buf, ct, "len {len}");
+            open(&key, &nonce, aad, &mut buf, &tag).unwrap();
+            assert_eq!(buf, pt, "len {len}");
         }
-        let inner = Hc640::new(&sk);
-        let block = |i: u64| {
-            let mut b = [0u8; 16];
-            b[..9].copy_from_slice(&nonce[15..]);
-            b[9..].copy_from_slice(&i.to_be_bytes()[1..]);
-            inner.encrypt_block(&mut b);
-            b
-        };
-        // 3. one-time key, 4. ciphertext
-        let otk: Vec<u8> = [block(0), block(1)].concat();
-        let ks: Vec<u8> = (2..2 + pt.len().div_ceil(16) as u64).flat_map(block).collect();
-        let ct: Vec<u8> = pt.iter().zip(&ks).map(|(p, k)| p ^ k).collect();
-        // 5. tag over the padded transcript
-        let mut t = aad.to_vec();
-        t.resize(t.len().div_ceil(16) * 16, 0);
-        t.extend_from_slice(&ct);
-        t.resize(t.len().div_ceil(16) * 16, 0);
-        t.extend_from_slice(&(aad.len() as u64).to_le_bytes());
-        t.extend_from_slice(&(ct.len() as u64).to_le_bytes());
-        let otk: [u8; 32] = otk.try_into().unwrap();
-        let tag: [u8; 16] = Poly1305::new(&otk.into()).compute_unpadded(&t).into();
-
-        let mut buf = pt.clone();
-        assert_eq!(seal(&key, &nonce, aad, &mut buf).unwrap(), tag);
-        assert_eq!(buf, ct);
     }
 }

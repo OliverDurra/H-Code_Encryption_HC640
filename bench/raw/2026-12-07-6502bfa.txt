@@ -1,0 +1,121 @@
+# HC640 benchmark, unprocessed output
+date (UTC):  2026-12-07T06:40:31Z
+revision:    6502bfa
+rustc:       rustc 1.100.0 (0ef1bc386 2026-11-09)
+cpu:         Intel(R) Xeon(R) Processor @ 2.10GHz
+cores:       4
+cpu flags:   aes avx2 avx512f sha_ni 
+memory:      15.7103 GiB
+kernel:      Linux 6.18.44-fc-v1252
+virtualised: yes
+profile:     cargo --release (see Cargo.toml)
+
+=== examples/bench.rs, run 1 of 3 ===
+message size     XHC640-Poly1305 MB/s XChaCha20-Poly1305 MB/s   cascade MB/s
+64 B                              4.3                   37.7            2.7   (XChaCha 9x faster than HC640)
+1024 B                           41.8                  435.5           29.9   (XChaCha 10x faster than HC640)
+65536 B                         107.2                 1279.1           97.4   (XChaCha 12x faster than HC640)
+16777216 B                      103.0                 1106.0           91.9   (XChaCha 11x faster than HC640)
+
+raw keystream, 16 MiB: HC640 v4 1742 MB/s | XChaCha20 1804 MB/s
+
+message size    HC640v4-Poly1305 MB/s  XChaCha20-Poly1305 MB/s
+64 B                             40.9                     38.2   (v4 / XChaCha = 1.07x)
+1024 B                          509.1                    437.5   (v4 / XChaCha = 1.16x)
+65536 B                        1460.5                   1210.8   (v4 / XChaCha = 1.21x)
+16777216 B                     1154.3                   1018.5   (v4 / XChaCha = 1.13x)
+
+message size          hc640     cascade     hc640v4  cascade-v4     xchacha
+1024 B                 30.1        27.2       354.0       192.8       386.1   MB/s
+65536 B               105.6        97.4      1588.1       704.7      1229.6   MB/s
+16777216 B             96.6        90.0       673.0       407.5       619.3   MB/s
+
+HC640 block cipher: 8-block (u128) 43.8 MB/s | 16-block portable 78.6 | 16-block AVX2 131.8 | 32-block AVX-512 131.1 MB/s
+timing   8-block: zeros 2855 ns, random 2855 ns, Welch t = -0.42 (|t| < 4.5: no leak detected)
+timing   8-block: zeros 2854 ns, random 2854 ns, Welch t = -0.84 (|t| < 4.5: no leak detected)
+timing   8-block: zeros 2856 ns, random 2856 ns, Welch t = -1.07 (|t| < 4.5: no leak detected)
+timing  16-block: zeros 1924 ns, random 1924 ns, Welch t = +0.37 (|t| < 4.5: no leak detected)
+timing  16-block: zeros 1926 ns, random 1926 ns, Welch t = -1.05 (|t| < 4.5: no leak detected)
+timing  16-block: zeros 1931 ns, random 1931 ns, Welch t = +1.48 (|t| < 4.5: no leak detected)
+timing  32-block: zeros 3792 ns, random 3792 ns, Welch t = +1.85 (|t| < 4.5: no leak detected)
+timing  32-block: zeros 3795 ns, random 3796 ns, Welch t = -3.85 (|t| < 4.5: no leak detected)
+timing  32-block: zeros 3788 ns, random 3788 ns, Welch t = -0.39 (|t| < 4.5: no leak detected)
+
+=== examples/bench.rs, run 2 of 3 ===
+message size     XHC640-Poly1305 MB/s XChaCha20-Poly1305 MB/s   cascade MB/s
+64 B                              4.2                   38.5            2.7   (XChaCha 9x faster than HC640)
+1024 B                           42.2                  439.7           30.2   (XChaCha 10x faster than HC640)
+65536 B                         104.9                 1250.8           97.3   (XChaCha 12x faster than HC640)
+16777216 B                      102.5                 1093.5           90.7   (XChaCha 11x faster than HC640)
+
+raw keystream, 16 MiB: HC640 v4 1730 MB/s | XChaCha20 1775 MB/s
+
+message size    HC640v4-Poly1305 MB/s  XChaCha20-Poly1305 MB/s
+64 B                             40.6                     38.4   (v4 / XChaCha = 1.06x)
+1024 B                          515.2                    439.7   (v4 / XChaCha = 1.17x)
+65536 B                        1683.2                   1277.1   (v4 / XChaCha = 1.32x)
+16777216 B                     1303.0                   1059.6   (v4 / XChaCha = 1.23x)
+
+message size          hc640     cascade     hc640v4  cascade-v4     xchacha
+1024 B                 32.9        30.3       441.3       203.3       381.1   MB/s
+65536 B               104.5        96.6      1491.8       641.7      1209.0   MB/s
+16777216 B             92.1        87.9       666.3       389.0       545.4   MB/s
+
+HC640 block cipher: 8-block (u128) 43.4 MB/s | 16-block portable 74.2 | 16-block AVX2 129.7 | 32-block AVX-512 120.6 MB/s
+timing   8-block: zeros 2863 ns, random 2863 ns, Welch t = +2.32 (|t| < 4.5: no leak detected)
+timing   8-block: zeros 2863 ns, random 2863 ns, Welch t = +0.19 (|t| < 4.5: no leak detected)
+timing   8-block: zeros 2865 ns, random 2865 ns, Welch t = +0.80 (|t| < 4.5: no leak detected)
+timing  16-block: zeros 1932 ns, random 1932 ns, Welch t = +1.48 (|t| < 4.5: no leak detected)
+timing  16-block: zeros 1925 ns, random 1925 ns, Welch t = +0.18 (|t| < 4.5: no leak detected)
+timing  16-block: zeros 1925 ns, random 1925 ns, Welch t = +0.46 (|t| < 4.5: no leak detected)
+timing  32-block: zeros 4119 ns, random 4119 ns, Welch t = +0.13 (|t| < 4.5: no leak detected)
+timing  32-block: zeros 4120 ns, random 4120 ns, Welch t = +2.96 (|t| < 4.5: no leak detected)
+timing  32-block: zeros 4119 ns, random 4120 ns, Welch t = -3.66 (|t| < 4.5: no leak detected)
+
+=== examples/bench.rs, run 3 of 3 ===
+message size     XHC640-Poly1305 MB/s XChaCha20-Poly1305 MB/s   cascade MB/s
+64 B                              4.3                   37.5            2.7   (XChaCha 9x faster than HC640)
+1024 B                           41.0                  424.9           27.9   (XChaCha 10x faster than HC640)
+65536 B                         103.3                 1258.2           92.1   (XChaCha 12x faster than HC640)
+16777216 B                      100.5                 1104.6           89.4   (XChaCha 11x faster than HC640)
+
+raw keystream, 16 MiB: HC640 v4 1416 MB/s | XChaCha20 1783 MB/s
+
+message size    HC640v4-Poly1305 MB/s  XChaCha20-Poly1305 MB/s
+64 B                             39.9                     37.0   (v4 / XChaCha = 1.08x)
+1024 B                          504.0                    427.0   (v4 / XChaCha = 1.18x)
+65536 B                        1649.3                   1274.3   (v4 / XChaCha = 1.29x)
+16777216 B                     1264.7                   1037.8   (v4 / XChaCha = 1.22x)
+
+message size          hc640     cascade     hc640v4  cascade-v4     xchacha
+1024 B                 32.4        29.4       430.3       203.8       379.0   MB/s
+65536 B               103.5        95.0      1540.1       693.3      1228.2   MB/s
+16777216 B             95.8        87.1       634.9       367.9       580.3   MB/s
+
+HC640 block cipher: 8-block (u128) 42.3 MB/s | 16-block portable 71.3 | 16-block AVX2 114.6 | 32-block AVX-512 118.6 MB/s
+timing   8-block: zeros 2867 ns, random 2868 ns, Welch t = -3.99 (|t| < 4.5: no leak detected)
+timing   8-block: zeros 2859 ns, random 2859 ns, Welch t = +0.46 (|t| < 4.5: no leak detected)
+timing   8-block: zeros 2860 ns, random 2860 ns, Welch t = +1.26 (|t| < 4.5: no leak detected)
+timing  16-block: zeros 1925 ns, random 1925 ns, Welch t = -0.20 (|t| < 4.5: no leak detected)
+timing  16-block: zeros 1924 ns, random 1925 ns, Welch t = -1.96 (|t| < 4.5: no leak detected)
+timing  16-block: zeros 1925 ns, random 1925 ns, Welch t = -0.11 (|t| < 4.5: no leak detected)
+timing  32-block: zeros 3793 ns, random 3794 ns, Welch t = -1.37 (|t| < 4.5: no leak detected)
+timing  32-block: zeros 3777 ns, random 3777 ns, Welch t = -0.29 (|t| < 4.5: no leak detected)
+timing  32-block: zeros 3787 ns, random 3786 ns, Welch t = +0.31 (|t| < 4.5: no leak detected)
+
+=== CLI: 256 MiB binary stream, encrypt then decrypt, per suite (3 runs each, seconds) ===
+xchacha     run 1: encrypt 0.61 s (443 MB/s), decrypt 0.60 s (449 MB/s)
+xchacha     run 2: encrypt 0.66 s (407 MB/s), decrypt 0.54 s (496 MB/s)
+xchacha     run 3: encrypt 0.72 s (374 MB/s), decrypt 0.60 s (448 MB/s)
+cascade-v4  run 1: encrypt 0.88 s (306 MB/s), decrypt 0.81 s (330 MB/s)
+cascade-v4  run 2: encrypt 0.94 s (285 MB/s), decrypt 0.75 s (360 MB/s)
+cascade-v4  run 3: encrypt 0.97 s (277 MB/s), decrypt 0.80 s (337 MB/s)
+cascade     run 1: encrypt 3.52 s (76 MB/s), decrypt 3.22 s (83 MB/s)
+cascade     run 2: encrypt 3.50 s (77 MB/s), decrypt 3.22 s (83 MB/s)
+cascade     run 3: encrypt 3.45 s (78 MB/s), decrypt 3.29 s (81 MB/s)
+hc640v4     run 1: encrypt 0.73 s (367 MB/s), decrypt 0.54 s (497 MB/s)
+hc640v4     run 2: encrypt 0.61 s (440 MB/s), decrypt 0.57 s (467 MB/s)
+hc640v4     run 3: encrypt 0.63 s (426 MB/s), decrypt 0.51 s (524 MB/s)
+hc640       run 1: encrypt 3.18 s (84 MB/s), decrypt 2.95 s (91 MB/s)
+hc640       run 2: encrypt 3.25 s (82 MB/s), decrypt 3.00 s (89 MB/s)
+hc640       run 3: encrypt 3.49 s (77 MB/s), decrypt 3.11 s (86 MB/s)
