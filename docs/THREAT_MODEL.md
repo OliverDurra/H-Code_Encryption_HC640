@@ -12,7 +12,7 @@
 | Adversary | Capability | Defended by |
 |---|---|---|
 | Network / storage observer | reads every ciphertext | AEAD cascade; hybrid post-quantum KEM |
-| Active attacker | modifies, reorders, truncates, replays, splices, re-labels | AEAD tags over the full header; stream chunk binding; authenticated suite byte |
+| Active attacker | modifies, reorders, truncates, splices, re-labels; replays within a stream or batch (replaying a whole message is not detected) | AEAD tags over the full header; stream chunk binding; authenticated suite byte |
 | Future quantum computer | breaks X25519, Ed25519; Grover on symmetric keys | ML-KEM-1024, ML-DSA-65; 256-bit symmetric keys |
 | Key substitution (man-in-the-middle on `.pub` exchange) | gives you a fake public key | fingerprints over the whole key; spoken challenge/countersign; trust store |
 | Malicious recipient (multi-recipient) | holds the file key | `--sign` (without it, recipients can forge for each other, a documented limit) |
@@ -26,6 +26,8 @@
 - **A compromised endpoint:** malware, a keylogger, or memory read by a privileged attacker.
 - **Weak passphrases.** Argon2id slows guessing; it can't make a weak passphrase strong.
 - **Hiding metadata:** message size, recipient count, signed or not, epoch ID, and timing are visible.
+- **Epoch revocation and rollback:** an epoch key can't be revoked before it expires, and an older
+  bundle still inside its validity window is accepted ([ASSURANCE.md](ASSURANCE.md) §4).
 - **Post-compromise security:** a stolen identity key can sign new epoch keys until it's replaced.
 - **Physical side channels:** power, EM and cache attacks on shared hardware beyond the timing test.
 - **Deniability:** signed messages are deliberately non-deniable.

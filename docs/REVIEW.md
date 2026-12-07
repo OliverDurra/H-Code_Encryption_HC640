@@ -16,7 +16,7 @@ think the weak spots are, and how to check your work quickly.
 
 ## 2. Security claims
 
-These are the claims we'd like falsified. Each is a claim about the design, not a proof.
+These are the claims we'd like falsified. Each is a claim about the design; [ASSURANCE.md](ASSURANCE.md) says which are proved, which are only tested, and what each assumes.
 
 **HC640 v4** (256-bit key, 192-bit nonce, 20 rounds)
 - **C1:** v4 is a PRF from (key, nonce, counter) to 128-byte blocks, with security close to 2^256 against
@@ -38,8 +38,10 @@ These are the claims we'd like falsified. Each is a claim about the design, not 
 - **C5 (cascade):** in suites 2 and 4, confidentiality and integrity hold if **either** XChaCha20-Poly1305
   or the HC640 AEAD is secure (independent keys from HMAC-SHA256).
 - **C6 (hybrid KEM):** the key-exchange secret is secure if **either** ML-KEM-1024 or X25519 is secure.
-- **C7 (signatures):** a forgery requires breaking **both** ML-DSA-65 and Ed25519. A signature binds the
-  envelope header, so a recipient can't re-encrypt a signed message to a third party unnoticed.
+- **C7 (signatures):** signatures are EUF-CMA if **either** ML-DSA-65 or Ed25519 is (the AND-combiner
+  theorem in the paper; assumptions in [ASSURANCE.md](ASSURANCE.md)). Strong unforgeability is not
+  claimed. A signature binds the envelope header, so a recipient can't re-encrypt a signed message to a
+  third party unnoticed.
 - **C8 (multi-recipient):** a non-recipient learns nothing. A stanza can't be moved to another message.
   *Not claimed:* without `--sign`, recipients can forge for each other (documented and tested).
 - **C9 (streams):** reordering, truncation, extension and splicing are detected.
@@ -48,8 +50,9 @@ These are the claims we'd like falsified. Each is a claim about the design, not 
 - **C11 (pairing):** answering a live challenge needs the pairing secret. The duress answer and the
   normal answer can't be told apart from the responder's side (output and timing).
 - **C12 (crypto agility):** for an agile key, the key-exchange secret is secure if **any one** KEM in its
-  set is secure; a signature forgery requires breaking **every** scheme in its signature set; and no
-  message or signature verifies against a key with a different set (`src/kem.rs`, `src/sig.rs`).
+  set is secure; signatures are EUF-CMA if **any one** scheme in its signature set is (not SUF-CMA unless
+  every scheme is); and no message or signature verifies against a key with a different set
+  (`src/kem.rs`, `src/sig.rs`).
 
 ## 3. Reduced-round challenges
 

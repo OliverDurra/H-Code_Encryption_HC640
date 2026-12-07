@@ -1,6 +1,7 @@
 \documentclass[11pt,a4paper]{article}
 \usepackage[margin=2.5cm]{geometry}
-\usepackage{amsmath,amssymb}
+\usepackage{amsmath,amssymb,amsthm}
+\newtheorem{theorem}{Theorem}
 \usepackage{booktabs}
 \usepackage{hyperref}
 \usepackage{xcolor}
@@ -162,12 +163,46 @@ is $\mathit{fp} \,\|\, m \,\|\, \mathit{ids} \,\|\, \sigma_1 \cdots \sigma_m$, a
 $T = \mathit{fp} \,\|\, m \,\|\, \mathit{ids} \,\|\, \mathit{data}$ under the label
 \texttt{"HC640 agile signature v1"} (prefixed for Ed25519; as the FIPS~204/205 context string otherwise).
 A verifier requires the block's set to equal the key's, the length to match it exactly, and \emph{every}
-$\sigma_i$ to verify, so a forgery needs all $m$ schemes broken (an AND combiner). Because $T$ includes
-the set and the signer's fingerprint, a block can't be stripped to fewer schemes or moved to another key.
+$\sigma_i$ to verify (an AND combiner). Because $T$ includes the set and the signer's fingerprint, a block
+can't be stripped to fewer schemes or moved to another key. Theorem~\ref{thm:and} states exactly what this
+gives.
 The block describes its own length, so a reader can locate the message without the signer's key and
 report the signer as unverified. SLH-DSA relies only on the security of SHA-3, the most conservative
 assumption available, and the archive preset carries it alongside Ed25519 and ML-DSA-87; it costs about
 1.5\,s to sign and 29\,KB per signature.
+
+\begin{theorem}[AND combiner]\label{thm:and}
+Fix a public key whose signature set is $s_1,\dots,s_m$. Assume (i) the component key pairs are generated
+independently (\HC{} draws each seed separately from the operating system's generator); (ii) the component
+secret keys sign nothing except through \HC{}'s signing function for this key; and (iii) at least one
+scheme $s_j$ is EUF-CMA. Then the combined scheme is EUF-CMA: an adversary that, given signatures on data
+$D_1,\dots,D_q$ of its choice, outputs a block that verifies on some $D^\ast \notin \{D_1,\dots,D_q\}$ yields a
+forger against $s_j$ with the same success probability and essentially the same running time.
+\end{theorem}
+\begin{proof}
+The reduction receives $s_j$'s public key and signing oracle, generates the other $m-1$ component keys
+itself, which (i) permits, and assembles the public key and fingerprint $\mathit{fp}$. It answers a query
+$D$ by forming $T = \mathit{fp} \,\|\, m \,\|\, \mathit{ids} \,\|\, D$, signing $T$ with its own keys and
+asking its oracle for $\sigma_j$; the simulation is exact. A valid block on $D^\ast$ contains a $\sigma_j$
+that $s_j$ accepts on $T^\ast = \mathit{fp} \,\|\, m \,\|\, \mathit{ids} \,\|\, D^\ast$. The prefix is fixed
+for the key, so $D \mapsto T$ is injective and $T^\ast$ was never queried; $(T^\ast,\sigma_j)$ is a
+forgery against $s_j$. Keys with the fixed Ed25519 + ML-DSA-65 pair are the case $m=2$, with
+$T = \texttt{"HC640 v4 signature"} \,\|\, D$ for Ed25519 and $T = D$ under that context string for ML-DSA.
+\end{proof}
+
+The theorem is in the standard model and needs nothing of the hash functions, but its assumptions and
+limits matter. Assumption (ii) holds inside \HC: one key signs four kinds of data (messages, which begin
+with the version byte 11; stream headers, which begin \texttt{HC640STR}; batch closings, which begin
+\texttt{"HC640 batch close v1"}; and epoch bundles, which begin \texttt{"HC640 epoch v2"} or \texttt{v1}). No
+string of one kind is a string of another, so no signature made for one purpose is accepted for another.
+It would fail if the component secrets were exported and used by other software. The theorem gives
+existential unforgeability only. A new block on already-signed data, differing in one $\sigma_k$, breaks the
+\emph{strong} unforgeability of $s_k$ alone, so the combination is SUF-CMA only if every scheme in the set
+is, and we claim only EUF-CMA; \HC{} never treats a signature's bytes as an identifier. Finally, a valid
+block shows that the key's holder signed $D$. It says nothing about when, whether the
+holder was authorised, or whether the content suits its use; those rest on which public keys are trusted
+(the spoken fingerprint), on the application's own checks, and on the epoch and batch rules. Several blocks
+under one key are one signer, not several approvals.
 
 Adding an algorithm is one registry entry and a known-answer test against official vectors. Keys made
 before signature agility still load and sign with the fixed Ed25519 + ML-DSA-65 pair.
@@ -325,7 +360,7 @@ bits, which is ample for one live attempt.
   equivalent to the original.
 \item \textbf{\HC's own vectors and an independent implementation.} 47 machine-readable vectors, matched by a
   Python implementation written from the specification alone, which includes its own ChaCha20 and Poly1305.
-\item \textbf{Fuzzing.} 11 libFuzzer targets with round-trip and tamper-rejection properties. The first minute
+\item \textbf{Fuzzing.} 12 libFuzzer targets with round-trip and tamper-rejection properties. The first minute
   found a crash on non-ASCII input and a glyph-decoder malleability bug, both fixed.
 \item \textbf{Machine-checked formats.} A Lean~4 model \cite{lean4} of the agile formats proves, with no
   unfinished proofs and only Lean's standard axioms, that algorithm sets, agile key tails and epoch bundles
@@ -341,6 +376,25 @@ bits, which is ample for one live attempt.
 \item \textbf{Dependencies.} \texttt{cargo audit} reports no known advisories.
 \end{itemize}
 
+Table~\ref{tab:assurance} separates what is proved from what is only tested or assumed; the repository's
+\texttt{docs/ASSURANCE.md} gives it claim by claim.
+
+\begin{table}[h]\centering\small
+\begin{tabular}{@{}p{0.17\linewidth}p{0.78\linewidth}@{}}\toprule
+Proved & Agile formats are unambiguous and a signature block needs the key's own set (Lean); signatures
+  are EUF-CMA if any one scheme is (Theorem~\ref{thm:and}); the KEM combiner is IND-CCA if any one KEM is
+  (\cite{ghp}, random-oracle model); every 4-round \vthree{} trail has $\ge 25$ active S-boxes (SAT). \\
+Tested only & Cascade, multi-recipient, stream and forward-secrecy properties; that the Rust matches the
+  Lean model; standard primitives against published vectors; parsers by fuzzing; constant time. \\
+Assumed & \vfour{} and \vthree{} are secure beyond our analysis; independent component keys used only
+  by \HC; the OS random generator; deletion of epoch secrets; users check fingerprints. \\
+Open & Third-party cryptanalysis; written proofs of the cascade, multi-recipient and stream claims;
+  epoch revocation and rollback (an older, unexpired epoch key is still accepted); replay of whole
+  messages; a proven link from the Rust to the Lean model. \\ \bottomrule
+\end{tabular}
+\caption{What is proved, tested, assumed and open.}\label{tab:assurance}
+\end{table}
+
 \section{Security claims and call for cryptanalysis}
 We state the claims we would like falsified:
 \begin{itemize}
@@ -353,8 +407,9 @@ We state the claims we would like falsified:
 \item[\textbf{C4--C11}] Cascade, hybrid KEM, signature binding, multi-recipient, stream, forward-secrecy and
   pairing properties, as stated in the repository's \texttt{docs/REVIEW.md}.
 \item[\textbf{C12}] For an agile key, the key-exchange secret is secure if \emph{any one} KEM in its set is;
-  a signature forgery requires breaking \emph{every} scheme in its set; and no message or signature
-  verifies against a key with a different set.
+  signatures are EUF-CMA if \emph{any one} scheme in the set is, under the assumptions of
+  Theorem~\ref{thm:and} (not SUF-CMA unless every scheme is); and no message or signature verifies against
+  a key with a different set.
 \end{itemize}
 Reduced-round variants are exposed in the API for experiments. Specifications, byte-level formats, vectors,
 proofs and every analysis program are in the repository \url{https://github.com/OliverDurra/H-Code_Encryption_HC640}.
@@ -364,11 +419,13 @@ proofs and every analysis program are in the repository \url{https://github.com/
 constants are not, and \vthree{} has seen only our analysis. Single-trail bounds don't cover clustering
 (differentials and linear hulls). Our ARX analysis is a bias test, not a search over trails. The Lean model covers only the agile formats, and
 its link to the Rust is tested, not proven. Forward secrecy
-is per epoch, and nothing protects against a compromised endpoint. Metadata (sizes, recipient count, epoch
+is per epoch, epoch keys can't be revoked before they expire, and nothing protects against a compromised
+endpoint. Metadata (sizes, recipient count, epoch
 identifiers) is visible. Agile keys can't yet share a multi-recipient message with other keys; \HC{}
 refuses rather than silently dropping algorithms. Agility survives the failure of some algorithms in a set,
 not all of them, and the $n$-KEM combiner's proof is in the random-oracle model. An agile signature is
-only as hard to forge as the strongest scheme in its set; its size and signing time are the sum of all of them.
+as hard to forge as the strongest scheme in its set, in the sense of Theorem~\ref{thm:and}; its size and
+signing time are the sum of all of them.
 
 \section*{Acknowledgements}
 We thank Dr.~Michael Mackesy of National University, San Diego, CA, for review and guidance.

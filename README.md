@@ -10,7 +10,7 @@ messages. Output can be HC640's own 640-hieroglyph alphabet, or plain ASCII.
 
 > **Reviewers and cryptanalysts:** start at [docs/REVIEW.md](docs/REVIEW.md) (claims, targets, reduced-round
 > challenges). Specs: [SPEC-v4.md](docs/SPEC-v4.md), [SPEC.md](docs/SPEC.md), [FORMAT.md](docs/FORMAT.md).
-> Threat model: [THREAT_MODEL.md](docs/THREAT_MODEL.md). Reporting: [SECURITY.md](SECURITY.md).
+> What is proved, tested, assumed and open: [ASSURANCE.md](docs/ASSURANCE.md). Threat model: [THREAT_MODEL.md](docs/THREAT_MODEL.md). Reporting: [SECURITY.md](SECURITY.md).
 > An independent Python implementation written from the specs (`reference/python/`) matches the Rust code
 > on all published vectors.
 
@@ -58,9 +58,9 @@ and it uses XChaCha20 inside.
 
 - **Cryptanalysis of HC640's cipher:** found and fixed two design flaws, then redesigned it (v3) for
   speed with a wide-trail linear layer. The best generic attack reaches 3 of 16 rounds. A SAT solver
-  proves every 4-round trail has exactly ≥ 25 active S-boxes, so single-trail attacks are out of reach
+  proves every 4-round trail has at least 25 active S-boxes, so single-trail attacks are out of reach
   after 4 of the 16 rounds ([docs/CRYPTANALYSIS.md](docs/CRYPTANALYSIS.md), [proof/](proof/)).
-- **Test vectors:** 2,044 Wycheproof cases plus RFC/FIPS vectors for every standard primitive.
+- **Test vectors:** 2,381 Wycheproof cases plus RFC/FIPS vectors for every standard primitive.
 - **Fuzzing:** 12 libFuzzer targets over every parser of untrusted input; found and fixed two bugs.
 - **Independent implementation:** a Python version written from the specs matches Rust on all 47 HC640 vectors.
 - **Dependencies:** `cargo audit` reports no known vulnerabilities in any of the 80 crates.
@@ -318,8 +318,9 @@ must stay readable for decades, so HQC goes in when FIPS 207 is final and an imp
 vectors: one entry in `src/kem.rs` and a known-answer test.
 
 The same holds for **signatures**. An agile key names the signature algorithms it signs with, and
-every one of them must verify, so a forgery needs all of them broken at once. Each signature says
-which algorithms it carries; a verifier refuses any set but the key's own.
+every one of them must verify. Signatures stay unforgeable (EUF-CMA) while any one algorithm in the set
+holds; the paper proves this and states its assumptions ([docs/ASSURANCE.md](docs/ASSURANCE.md)). Each
+signature says which algorithms it carries; a verifier refuses any set but the key's own.
 
 | ID | Algorithm | Math | Public key | Per signature |
 |---|---|---|---|---|
@@ -534,9 +535,10 @@ guarantee: serious projects fuzz continuously for days, as OSS-Fuzz does.
 
 ## Test vectors
 
-`tests/kat.rs` checks every standard primitive HC640 uses against published vectors: 2,044 Wycheproof
-cases (X25519, XChaCha20-Poly1305, ML-KEM-1024 keygen/encaps/decaps, Ed25519, ML-DSA-65 sign/verify,
-HMAC-SHA256) plus RFC/FIPS vectors for SHA-256, X25519, Poly1305, Argon2id and Ed25519. It also checks
+`tests/kat.rs` checks every standard primitive HC640 uses against published vectors: 2,381 Wycheproof
+cases (X25519, XChaCha20-Poly1305, ML-KEM-1024 keygen/encaps/decaps, Ed25519, ML-DSA-65 and ML-DSA-87
+sign/verify, HMAC-SHA256) plus RFC/FIPS vectors for SHA-256, X25519, Poly1305, Argon2id and Ed25519, NIST
+ACVP vectors for SLH-DSA-SHAKE-256s and the official FrodoKEM-1344-SHAKE known-answer tests. It also checks
 HC640's own policy on the hostile cases. That found one gap, now fixed: `.pub` files with a low-order
 X25519 key used to load, and only failed at encryption time. Sources and SHA-256s: `tests/vectors/README.md`.
 

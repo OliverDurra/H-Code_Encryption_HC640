@@ -87,9 +87,18 @@ the sender must use exactly that set.
 | 1 | X25519 (ciphertext = ephemeral public key; all-zero secret rejected) | 32 | 32 | 32 |
 | 2 | ML-KEM-1024 | 1568 | 1568 | 32 |
 | 3 | FrodoKEM-1344-SHAKE (mu, salt random) | 21520 | 21696 | 32 |
-| 4 | reserved: HQC-256, once FIPS 207 is final. Readers refuse it. | | | |
+| 4 | reserved (see below). Readers refuse it. | | | |
 
 A set is 2..8 distinct IDs in ascending order with at least one post-quantum KEM (any ID but 1).
+
+**ID 4 names exactly one algorithm:** HQC-256 (NIST security category 5) with the parameters and the
+public key, ciphertext and shared-secret encodings of the **final** FIPS 207. It is not assigned to any
+earlier HQC: not the round-4 submission (v5.0 or v5.1) and not a FIPS 207 draft. If an earlier version
+is ever supported, it gets a new ID. When FIPS 207 is published, this row is filled in with its sizes
+and the document's DOI, and support lands only with: the official known-answer tests, NIST ACVP vectors
+once they exist, tests of every malformed length, a fuzz target for the decoder, and the Lean registry
+and differential test updated to match. IDs in this table and in the signature table (§3.4.1) are never reused
+or reassigned.
 
 ```
 header = n || ids || ct_1 || ... || ct_n                       (in ID order)

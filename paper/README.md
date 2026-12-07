@@ -1,6 +1,6 @@
 # HC640 paper (IACR ePrint draft)
 
-`hc640.tex` is the source; `hc640.pdf` is the compiled draft (9 pages).
+`hc640.tex` is the source; `hc640.pdf` is the compiled draft (10 pages).
 
 ```sh
 cd paper && pdflatex hc640.tex && pdflatex hc640.tex
